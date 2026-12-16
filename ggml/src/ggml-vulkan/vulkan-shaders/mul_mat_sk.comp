@@ -18,6 +18,7 @@ layout(push_constant) uniform P {
     uint ss1;
     uint ss2;
     uint do_sub;
+    uint pad;   // 1: the last row of A is an implicit zero row (fused PAD)
 } p;
 
 layout(binding = 0) readonly buffer A { float data_a[]; };
@@ -31,9 +32,10 @@ void main() {
     const uint r = gl_WorkGroupID.x*256u + gl_LocalInvocationID.x;
     const uint j = gl_WorkGroupID.y;
     const bool vr = r < p.m;
+    const bool vra = r < (p.m - p.pad);
     float av[16];
     [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-        av[i] = vr ? data_a[i + 16u*r] : 0.0f;
+        av[i] = vra ? data_a[i + 16u*r] : 0.0f;
     }
     const uint tid = gl_LocalInvocationID.x;
     const uint elems = 16u*p.batch;

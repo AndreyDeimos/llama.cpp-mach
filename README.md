@@ -12,8 +12,8 @@ This fork adds a Vulkan decode path for [Majorana-1](#majorana-1) (Inkling-2-Min
 
 | Backend | tg128, `-r 1` (fresh process) | tg128, `-r 2` | pp128 |
 |---|---:|---:|---:|
-| CUDA (`build/bin`, upstream fast path) | 64.14 t/s | 64.03 t/s | 530.0 t/s |
-| Vulkan (`build-vk`, this fork) | **56.34 t/s** (56.20–56.60) | **55.61 t/s** (55.32–56.06) | 529.3 t/s |
+| CUDA (`build/bin`, upstream fast path) | 63.95 t/s | 64.03 t/s | 528.0 t/s |
+| Vulkan (`build-vk`, this fork) | **56.10 t/s** (55.96–56.39) | **55.40 t/s** (55.25–55.65) | 528.4 t/s |
 | Vulkan, all fork fusions disabled | — | 46.52 t/s | 505.0 t/s |
 
 Commands:
@@ -25,10 +25,10 @@ Commands:
 ./build-vk/bin/llama-bench -m Majorana-1.gguf -ngl 99 -fa on -ub 128 -ctk q4_0 -ctv q4_0 -p 128 -n 16 -r 2
 ```
 
-- tg128: mean of five fresh processes (`-r 1`) and five `-r 2` runs. The second repetition drifts down ~1 t/s as the card warms, so the fresh `-r 1` range (56.20–56.60) is the steady-state decode rate. CUDA: three `-r 2` runs (64.01–64.04) and two `-r 1` runs (64.08–64.19).
+- tg128: mean of nine fresh processes (`-r 1`) and five `-r 2` runs on the current build. The second repetition drifts down ~0.7 t/s as the card warms, so the fresh `-r 1` range (55.96–56.39) is the steady-state decode rate. Absolute tg128 drifts by ~0.3 t/s between runs with the GPU/CPU state; on the same state the A/B gain over the previous build is ~+0.35 t/s (55.6 → 56.0). CUDA: one `-r 1` run on the current state and three earlier `-r 2` runs (64.01–64.04).
 - "all fork fusions disabled" disables the Vulkan fusion plans (`GGML_VK_DISABLE_{SITU,CONV,L2FUSE,NORMDEC,CTRLFUSE,CNORM,CTMIX,MATSKFUSE,SIGMUL,TRELLIS_GRP,MATVEC,TANH_MUL}`) but keeps the base Vulkan trellis kernels; its numbers are from one `-r 2` run and one `-p 128 -n 16 -r 1` run.
-- Quality on a 1024-token sample (8 × 128-token chunks): PPL **4.6648 ± 0.40** for Vulkan default, **4.6502 ± 0.40** for CUDA, **4.6811 ± 0.41** for Vulkan with all fork fusions disabled. On a 63-token sample, Vulkan default vs CUDA: KL 0.00007, ΔP RMS 0.23%, 62/63 top-1 agreement (one near-tie flip). The `rms_norm`/`add_rms_norm`, L2 clip and CTMIX fusions are bit-exact vs the un-fused Vulkan baseline.
-- About 71% of the Vulkan token time is the trellis matmuls (12.8 ms of 18.0 ms); the remaining gap to CUDA is mostly trellis kernel efficiency and the coarser graph-level fusions in `ggml/src/ggml-cuda/fusion.cu`.
+- Quality on a 1024-token sample (8 × 128-token chunks): PPL **4.6648 ± 0.40** for Vulkan default, **4.6502 ± 0.40** for CUDA, **4.6811 ± 0.41** for Vulkan with all fork fusions disabled. On a 63-token sample, Vulkan default vs CUDA: KL 0.00007, ΔP RMS 0.23%, 62/63 top-1 agreement (one near-tie flip). The `rms_norm`/`add_rms_norm`, L2 clip, CTMIX, PAD→mat_sk and dynamic short-conv fusions are bit-exact vs the un-fused Vulkan baseline (logits identical on the 63-token sample, PPL 4.1297).
+- About 72% of the Vulkan token time is the trellis matmuls (12.8 ms of 17.7 ms, 2328 nodes/token; the per-token GPU profile total is down from 18.1 ms / 2535 nodes before the PAD and dynamic short-conv fusions); the remaining gap to CUDA is mostly trellis kernel efficiency and the coarser graph-level fusions in `ggml/src/ggml-cuda/fusion.cu`.
 
 ## Quick start
 

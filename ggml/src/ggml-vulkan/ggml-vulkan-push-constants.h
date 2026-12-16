@@ -872,6 +872,8 @@ struct vk_conv_fused_push_constants {
     uint32_t n_channels;
     float scale_s;
     float scale_b;
+    uint32_t has_dyn;
+    uint32_t n_heads;
 };
 
 struct vk_rms_dec_push_constants {
@@ -1478,7 +1480,7 @@ struct vk_row_mix_push_constants {
 
 struct vk_mat_sk_push_constants {
     uint32_t k; uint32_t m; uint32_t n; uint32_t batch;
-    uint32_t ss1; uint32_t ss2; uint32_t do_sub;
+    uint32_t ss1; uint32_t ss2; uint32_t do_sub; uint32_t pad;
 };
 
 struct vk_trellis_idx_pre_push_constants {

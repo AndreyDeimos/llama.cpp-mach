@@ -1444,6 +1444,10 @@ struct vk_conv_plan {
     uint32_t n_channels;
     float s;
     float b;
+    const ggml_tensor * dynamic; // input-dependent conv taps (4 * n_heads), or nullptr
+    uint32_t n_heads;
+    const ggml_tensor * dyn_skip[12]; // CONT / MUL / term ADD nodes folded into the conv kernel
+    int dyn_skip_n;
 };
 
 struct vk_l2_plan {
@@ -1489,6 +1493,8 @@ struct vk_matsk_plan {
     const ggml_tensor * mul;
     const ggml_tensor * sub;
     const ggml_tensor * oth;
+    const ggml_tensor * pad;   // fused one-zero-row PAD on the bias, or nullptr
+    const ggml_tensor * bias;  // unpadded bias (src0) when pad != nullptr
 };
 
 struct vk_ctmix_plan {

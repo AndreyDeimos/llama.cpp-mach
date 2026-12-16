@@ -5,6 +5,8 @@ layout(push_constant, std430) uniform Parameters {
     uint n_channels;
     float scale_s;
     float scale_b;
+    uint has_dyn;
+    uint n_heads;
 };
 layout(binding = 0) readonly buffer PastBuf { float past[]; };
 layout(binding = 1) readonly buffer CurBuf { float cur[]; };
@@ -12,6 +14,7 @@ layout(binding = 2) readonly buffer WBuf { float w[]; };
 layout(binding = 3) writeonly buffer DstBuf { float dst[]; };
 layout(binding = 4) writeonly buffer StateBuf { float state[]; };
 layout(binding = 5) readonly buffer ResBuf { float res[]; };
+layout(binding = 6) readonly buffer DynBuf { float dyn[]; };
 void main() {
     const uint c = gl_WorkGroupID.x*WG + gl_LocalInvocationID.x;
     if (c >= n_channels) return;
@@ -19,7 +22,23 @@ void main() {
     const float x1 = past[c*3u + 1u];
     const float x2 = past[c*3u + 2u];
     const float x3 = cur[c];
-    const float acc = w[c*4u+0u]*x0 + w[c*4u+1u]*x1 + w[c*4u+2u]*x2 + w[c*4u+3u]*x3;
+    float acc = w[c*4u+0u]*x0 + w[c*4u+1u]*x1 + w[c*4u+2u]*x2 + w[c*4u+3u]*x3;
+    if (has_dyn != 0u) {
+        const uint h = c / (n_channels / n_heads);
+        const float d0 = dyn[0u + 4u*h];
+        const float d1 = dyn[1u + 4u*h];
+        const float d2 = dyn[2u + 4u*h];
+        const float d3 = dyn[3u + 4u*h];
+        // the graph rounds each tap product to f32 before the add: keep the products separate (no FMA)
+        precise float t0 = x3*d0;
+        precise float t1 = x2*d1;
+        precise float t2 = x1*d2;
+        precise float t3 = x0*d3;
+        acc = acc + t0;
+        acc = acc + t1;
+        acc = acc + t2;
+        acc = acc + t3;
+    }
     const float y = (acc + x3)*scale_s + scale_b;
     dst[c] = y + res[c];
     state[c*3u + 0u] = x1;
