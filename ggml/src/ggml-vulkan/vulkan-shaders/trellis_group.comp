@@ -1,0 +1,79 @@
+#version 450
+
+// Trellis matmul step 1: group the (slot, token) pairs by expert, in one workgroup.
+// Scratch ints (G = n_exp): [0,G) count, [G,2G) offset, [2G,3G) expert id, [3G,4G) empty, [4G,4G+P) pair p = t*n_used + s sorted by group.
+// Without ids there is one group and every pair is in pair order (expert 0).
+// Counts and cursors stay in shared memory: barrier() does not make plain buffer stores visible, so each buffer element has one writer.
+
+#extension GL_EXT_control_flow_attributes : require
+
+#define WG 256u
+#define MAX_GROUPS 1024u   // enforced by supports_op (desc matrices <= 1024)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n_used;
+    uint n_tok;
+    uint n_groups;
+    uint has_ids;
+    uint ids_s0;
+    uint ids_s1;
+};
+
+layout(binding = 0) readonly buffer IBuf { int ids[]; };
+layout(binding = 1) writeonly buffer SBuf { int scr[]; };
+
+shared int sh_cnt[MAX_GROUPS];
+shared int sh_cur[MAX_GROUPS];
+shared int sh_act[MAX_GROUPS];
+
+uint group_of(uint p) {
+    if (has_ids == 0u) {
+        return 0u;
+    }
+    const uint s = p % n_used;
+    const uint t = p / n_used;
+    return uint(ids[s*ids_s0 + t*ids_s1]);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint P   = n_used * n_tok;
+
+    for (uint g = tid; g < n_groups; g += 256u) {
+        sh_cnt[g]  = 0;
+    }
+    barrier();
+    for (uint p = tid; p < P; p += 256u) {
+        const uint g = group_of(p);
+        atomicAdd(sh_cnt[g], 1);
+    }
+    barrier();
+    if (tid == 0u) {
+        int off = 0;
+        uint n_act = 0u;
+        for (uint g = 0; g < n_groups; ++g) {
+            const int c = sh_cnt[g];
+            sh_cur[g] = off;
+            scr[g]               = c;            // cnt
+            scr[n_groups + g]    = off;          // off
+            scr[2u*n_groups + g] = int(g);       // orig id (expert)
+            off += c;
+            if (c > 0) {
+                sh_act[n_act++] = int(g);
+            }
+        }
+        const uint act_off = 4u*n_groups + P;
+        for (uint i = 0u; i < n_act; ++i) {
+            scr[act_off + i] = sh_act[i];
+        }
+        scr[act_off + P] = int(n_act);
+    }
+    barrier();
+    for (uint p = tid; p < P; p += 256u) {
+        const uint g = group_of(p);
+        const int pos = atomicAdd(sh_cur[g], 1);
+        scr[4u*n_groups + uint(pos)] = int(p);
+    }
+}

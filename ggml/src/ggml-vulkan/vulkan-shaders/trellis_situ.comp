@@ -1,0 +1,29 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#define WG 256u
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant, std430) uniform Parameters {
+    uint n_ff;
+    uint n_slots;
+    float s0, b0, s1, b1, s2, b2, s3, b3;
+};
+layout(binding = 0) readonly buffer SBuf { float src[]; };
+layout(binding = 1) writeonly buffer DBuf { float dst[]; };
+void main() {
+    const uint idx = gl_WorkGroupID.x*WG + gl_LocalInvocationID.x;
+    const uint total = n_ff*n_slots;
+    if (idx >= total) return;
+    const uint slot = idx / n_ff;
+    const uint j = idx - slot*n_ff;
+    const uint base = slot*(2u*n_ff) + j;
+    const float gate = src[base];
+    const float up = src[base + n_ff];
+    const float g1 = gate*s0 + b0;
+    const float u1 = up*s2 + b2;
+    const float tg = 1.0f - 2.0f/(exp(2.0f*g1) + 1.0f);
+    float a = tg*s1 + b1;
+    a *= 1.0f/(1.0f + exp(-gate));
+    const float tu = 1.0f - 2.0f/(exp(2.0f*u1) + 1.0f);
+    float u = tu*s3 + b3;
+    dst[idx] = a*u;
+}

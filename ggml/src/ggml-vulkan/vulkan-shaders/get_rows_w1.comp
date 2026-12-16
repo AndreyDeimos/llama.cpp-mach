@@ -1,0 +1,24 @@
+#version 450
+
+// single-column get_rows fast path (head permutation): d[i] = a[b[i]*s0s]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n;
+    uint s0s;
+    uint is;
+    uint ds;
+};
+
+layout(binding = 0) readonly buffer ABuf { float a[]; };
+layout(binding = 1) readonly buffer BBuf { int b[]; };
+layout(binding = 2) buffer DBuf { float d[]; };
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= n) {
+        return;
+    }
+    const uint r = uint(b[i*is]);
+    d[i*ds] = a[r*s0s];
+}

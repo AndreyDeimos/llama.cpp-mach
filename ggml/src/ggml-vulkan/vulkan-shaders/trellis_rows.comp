@@ -1,0 +1,61 @@
+#version 450
+
+// Trellis embedding gather, phase 1: hat[c*chunk + i] = lut[state]*scale[v] for the requested row v.
+// grid: one workgroup per token, 256 threads; state = 16-bit window at bit i*bits of the chunk stream (tail-biting).
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#define WG 256u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n;
+    uint chunk;
+    uint n_tok;
+    uint scr_off;
+};
+
+layout(binding = 0) readonly buffer CBuf { uint16_t codes[]; };
+layout(binding = 1) readonly buffer RBuf { int rows[]; };
+layout(binding = 2) readonly buffer DBuf { int desc[]; };
+layout(binding = 3) readonly buffer ScBuf { float16_t scale[]; };
+layout(binding = 4) readonly buffer IBuf { int ids[]; };
+layout(binding = 5) readonly buffer LBuf { float16_t lut[]; };
+layout(binding = 6) buffer FBuf { float scr[]; };
+
+uint win(const uint tw, const uint words, const uint b) {
+    const uint wi = b >> 4u;
+    const uint o  = b & 15u;
+    const uint wn = wi + 1u < words ? wi + 1u : 0u;
+    const uint w2 = (uint(codes[tw + wi]) << 16) | uint(codes[tw + wn]);
+    return (w2 >> (16u - o)) & 0xFFFFu;
+}
+
+void main() {
+    const uint t   = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint v   = uint(ids[t]);
+
+    const uint w0    = uint(rows[2u*v + 0u]);
+    const uint di    = uint(rows[2u*v + 1u]);
+    const uint bits  = uint(desc[di*8u + 1u]);
+    const uint lbase = uint(desc[di*8u + 3u]);
+    const uint a0    = uint(desc[di*8u + 4u]);
+    const uint a1    = uint(desc[di*8u + 5u]);
+    const uint words = chunk*bits/16u;
+    const float rs   = float(scale[v]);
+
+    for (uint idx = tid; idx < n; idx += WG) {
+        const uint c = idx/chunk;
+        const uint i = idx % chunk;
+        const uint s = win(w0 + c*words, words, i*bits);
+        const uint i0 = ((s*a0) & 0xFFFFu) >> 10u;
+        const uint i1 = ((s*a1) & 0xFFFFu) >> 10u;
+        scr[scr_off + 2u*t*n + idx] = float(lut[lbase + i0 + i1])*rs;
+    }
+}

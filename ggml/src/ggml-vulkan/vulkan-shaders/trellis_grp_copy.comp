@@ -1,0 +1,15 @@
+#version 450
+#define WG 256u
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant, std430) uniform Parameters {
+    uint n;
+    uint src_off;
+};
+layout(binding = 0) readonly buffer SBuf { float src[]; };
+layout(binding = 1) buffer DBuf { float dst[]; };
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint gid = gl_WorkGroupID.x;
+    const uint i = gid*WG + tid;
+    if (i < n) dst[i] = src[src_off + i];
+}

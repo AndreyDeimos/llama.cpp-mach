@@ -1,0 +1,36 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { float data_a[]; };
+layout(binding = 1) readonly buffer B { float data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+
+layout (push_constant) uniform parameter {
+    uint k;
+    uint m;
+    uint n;
+    uint s0;
+    uint s1;
+    uint s2;
+    uint batch;
+} p;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint mn = p.m * p.n;
+    const uint t = idx / mn;
+    const uint rem = idx - t * mn;
+    const uint j = rem / p.m;
+    const uint r = rem - j * p.m;
+    if (t >= p.batch) {
+        return;
+    }
+    float acc = 0.0;
+    const uint ab = t * p.k * p.m + r * p.k;
+    const uint bb = t * p.s2 + j * p.s1;
+    for (uint i = 0; i < p.k; ++i) {
+        acc += data_a[i + ab] * data_b[i * p.s0 + bb];
+    }
+    data_d[idx] = acc;
+}

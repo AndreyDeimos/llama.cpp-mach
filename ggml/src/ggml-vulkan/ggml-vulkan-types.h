@@ -953,6 +953,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_cpy_f32_quant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_cpy_quant_f32[GGML_TYPE_COUNT];
     vk_pipeline pipeline_cpy_transpose_16, pipeline_cpy_transpose_32;
+    vk_pipeline pipeline_cpy_transpose_small0_32;
+    vk_pipeline pipeline_cpy_strided_rows_32;
     vk_pipeline pipeline_cpy_transpose_f32_f16;
     vk_pipeline pipeline_cpy_transpose_02_16, pipeline_cpy_transpose_02_32;
     // [src0 0=fp32,1=fp16][dst]
@@ -979,7 +981,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_unary[GGML_UNARY_OP_COUNT][3];
 
     // fused UNARY+MUL pipelines: [op][0=fp32,1=fp16,2=bf16][norepeat][op_on_b]
-    vk_pipeline pipeline_unary_mul[4][3][2][2];
+    vk_pipeline pipeline_unary_mul[5][3][2][2];
 
     vk_pipeline pipeline_add1_f16_f16;
     vk_pipeline pipeline_add1_f16_f32;
@@ -988,6 +990,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_arange_f32;
 
     vk_pipeline pipeline_fill_f32;
+    vk_pipeline pipeline_row_mix_f32;
+    vk_pipeline pipeline_mat_sk_f32;
     vk_pipeline pipeline_fill_f16;
 
     vk_pipeline pipeline_sleep;
@@ -1080,6 +1084,47 @@ struct vk_device_struct {
     vk_pipeline pipeline_mach1_d4_map_f32;
     vk_pipeline pipeline_mach1_d4_walk_f32;
     vk_pipeline pipeline_mach1_d4_out_f32;
+    vk_pipeline pipeline_trellis_group_f32;
+    vk_pipeline pipeline_trellis_situ_f32;
+    vk_pipeline pipeline_trellis_conv_fused_f32;
+    vk_pipeline pipeline_rms_norm_dec_f32;
+    vk_pipeline pipeline_l2_scale_f32;
+    vk_pipeline pipeline_trellis_conv_fused_res_f32;
+    vk_pipeline pipeline_ctrl_tail_f32;
+    vk_pipeline pipeline_control_norm2_f32;
+    vk_pipeline pipeline_sigmoid_mul_f32;
+    vk_pipeline pipeline_matvec_k64_f16;
+    vk_pipeline pipeline_matvec_smallm2304_f16;
+    vk_pipeline pipeline_matvec_smallm4608_f16;
+    vk_pipeline pipeline_trellis_rot_in_f32;
+    vk_pipeline pipeline_trellis_rot_in_w_f32;
+    vk_pipeline pipeline_trellis_walk_f32;
+    vk_pipeline pipeline_trellis_walk_loop_f32;
+    vk_pipeline pipeline_get_rows_w1_f32;
+    vk_pipeline pipeline_trellis_walk_dec3_f32;
+    vk_pipeline pipeline_trellis_walk_dec3_loop_f32;
+    vk_pipeline pipeline_trellis_walk_dec3_act_f32;
+    vk_pipeline pipeline_trellis_walk_dec3_moe_high_f32;
+    vk_pipeline pipeline_trellis_walk_dec3_dense_f32;
+    vk_pipeline pipeline_trellis_walk_dec3_dense4_f32;
+    vk_pipeline pipeline_trellis_grp_rotin_f32;
+    vk_pipeline pipeline_trellis_grp_walk_f32;
+    vk_pipeline pipeline_trellis_grp_rotout_f32;
+    vk_pipeline pipeline_trellis_grp_copy_f32;
+    vk_pipeline pipeline_trellis_idx_pre_f32;
+    vk_pipeline pipeline_trellis_walk_idx_f32;
+    vk_pipeline pipeline_trellis_walk_dec4_f32;
+    vk_pipeline pipeline_trellis_walk_mma_cm1;
+    vk_pipeline pipeline_trellis_walk_mma_h_cm1;
+    vk_pipeline pipeline_trellis_walk_mma_f_cm1;
+    vk_pipeline pipeline_trellis_walk_mma_d2_cm1;
+    vk_pipeline pipeline_trellis_walk_mma_d4_cm1;
+    vk_pipeline pipeline_trellis_walk_mma_d8_cm1;
+    vk_pipeline pipeline_trellis_rot_out_f32;
+    vk_pipeline pipeline_trellis_rot_out_w_f32;
+    vk_pipeline pipeline_trellis_rows_f32;
+    vk_pipeline pipeline_trellis_dct_f32;
+    vk_pipeline pipeline_trellis_out_f32;
     vk_pipeline pipeline_gated_linear_attn_f32;
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
@@ -1382,6 +1427,87 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+struct vk_conv_plan {
+    const ggml_tensor * concat;
+    const ggml_tensor * cpy;
+    const ggml_tensor * conv;
+    const ggml_tensor * add;
+    const ggml_tensor * scale;
+    const ggml_tensor * past;
+    const ggml_tensor * cur;
+    const ggml_tensor * weight;
+    const ggml_tensor * state_dst;
+    const ggml_tensor * dst;
+    const ggml_tensor * add2;
+    const ggml_tensor * residual;
+    const ggml_tensor * dst_final;
+    uint32_t n_channels;
+    float s;
+    float b;
+};
+
+struct vk_l2_plan {
+    const ggml_tensor * l2;
+    const ggml_tensor * scale;
+    const ggml_tensor * mul;
+    const ggml_tensor * w;
+    const ggml_tensor * src;
+    const ggml_tensor * dst;
+    uint32_t ncols;
+    uint32_t nrows;
+    float eps;
+    float s;
+    float b;
+};
+
+struct vk_ctrl_plan {
+    const ggml_tensor * u1;
+    const ggml_tensor * m1;
+    const ggml_tensor * u2;
+    const ggml_tensor * m2;
+    const ggml_tensor * sub;
+    const ggml_tensor * add;
+    const ggml_tensor * fpre;
+    const ggml_tensor * gpre;
+    const ggml_tensor * cur;
+    const ggml_tensor * msg;
+    const ggml_tensor * dst;
+    uint32_t n;
+};
+
+struct vk_cnorm_plan {
+    const ggml_tensor * concat;
+    const ggml_tensor * norm;
+    const ggml_tensor * a;
+    const ggml_tensor * b;
+    const ggml_tensor * dst;
+    uint32_t ncols;
+    float eps;
+};
+
+struct vk_matsk_plan {
+    const ggml_tensor * mul;
+    const ggml_tensor * sub;
+    const ggml_tensor * oth;
+};
+
+struct vk_ctmix_plan {
+    const ggml_tensor * cont;
+    const ggml_tensor * mul;
+    const ggml_tensor * src0;
+    const ggml_tensor * src1;
+    const ggml_tensor * dst;
+};
+
+struct vk_sigmul_plan {
+    const ggml_tensor * sig;
+    const ggml_tensor * mul;
+    const ggml_tensor * gate;
+    const ggml_tensor * attn;
+    const ggml_tensor * dst;
+    uint32_t n;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1395,6 +1521,39 @@ struct ggml_backend_vk_context {
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
+    // Decode-only cache: f16 copies of f32 model weight matrices used by n=1 matvecs (halves weight read bytes)
+    std::unordered_map<const ggml_tensor *, vk_buffer> f16_weight_cache;
+    struct vk_trellis_idx_entry {
+        vk_buffer buf;
+        const void * data;
+        int64_t m;
+        int64_t n;
+    };
+    std::unordered_map<const ggml_tensor *, vk_trellis_idx_entry> trellis_idx_cache;
+    vk_buffer trellis_grp_buf { nullptr };
+    size_t trellis_grp_buf_size { 0 };
+    bool trellis_grp_buf_used { false };
+    const ggml_tensor * trellis_grp_pending[4] {};
+    uint32_t trellis_grp_pending_m[4] {};
+    uint32_t trellis_grp_pending_off[4] {};
+    int trellis_grp_pending_n { 0 };
+    const ggml_tensor * situ_skip[256] {};
+    int situ_skip_n { 0 };
+    vk_conv_plan conv_plans[8];
+    int conv_plans_n { 0 };
+    vk_l2_plan l2_plans[8];
+    int l2_plans_n { 0 };
+    vk_ctrl_plan ctrl_plans[16];
+    int ctrl_plans_n { 0 };
+    int ctrl_plans_created { 0 };
+    vk_cnorm_plan cnorm_plans[8];
+    int cnorm_plans_n { 0 };
+    vk_matsk_plan matsk_plans[8];
+    int matsk_plans_n { 0 };
+    vk_ctmix_plan ctmix_plans[8];
+    int ctmix_plans_n { 0 };
+    vk_sigmul_plan sigmul_plans[8];
+    int sigmul_plans_n { 0 };
     // MACH1 op scratch, split in two halves that consecutive MACH1 ops alternate between
     size_t prealloc_size_mach1 {};
     vk_buffer prealloc_mach1;

@@ -858,6 +858,110 @@ struct vk_op_mach1_int_mm_push_constants {
     uint32_t bits, n, m, n_tokens, ngr, grp;
 };
 
+// TRELLIS codec ops (trellis-coded weights): field order matches the push blocks of the trellis_* shaders
+struct vk_op_trellis_group_push_constants {
+    uint32_t n_used, n_tok, n_groups, has_ids, ids_s0, ids_s1;
+};
+struct vk_trellis_situ_push_constants {
+    uint32_t n_ff;
+    uint32_t n_slots;
+    float s0, b0, s1, b1, s2, b2, s3, b3;
+};
+
+struct vk_conv_fused_push_constants {
+    uint32_t n_channels;
+    float scale_s;
+    float scale_b;
+};
+
+struct vk_rms_dec_push_constants {
+    uint32_t ncols;
+    float eps;
+    uint32_t do_mul;
+};
+
+struct vk_l2_scale_push_constants {
+    uint32_t ncols;
+    uint32_t nrows;
+    float eps;
+    float scale_s;
+    float scale_b;
+    uint32_t do_mul;
+};
+
+struct vk_ctrl_tail_push_constants {
+    uint32_t n;
+};
+
+struct vk_control_norm2_push_constants {
+    uint32_t ncols;
+    float eps;
+};
+
+struct vk_sigmoid_mul_push_constants {
+    uint32_t n;
+    uint32_t pad[3];
+};
+
+struct vk_matvec_k64_push_constants {
+    uint32_t m;
+};
+
+struct vk_matvec_smallm_push_constants {
+    uint32_t m;
+    uint32_t k;
+};
+
+struct vk_op_trellis_rot_in_push_constants {
+    uint32_t n, m, rot, n_used, n_x, n_part, xr_off, has_ids, has_io, ids_s0, ids_s1, x_s1, x_s2, io_s1, signs_s1, n_tok, f16_out;
+};
+struct vk_op_trellis_walk_push_constants {
+    uint32_t m, n, n_part, n_groups, xr_off, z_off, has_rbs, rbs_g, has_ids, n_used, n_tok, pad;
+};
+struct vk_op_trellis_grp_rotin_push_constants {
+    uint32_t n;
+    uint32_t sign_off[5];
+    uint32_t io_off[5];
+};
+
+struct vk_op_trellis_grp_walk_push_constants {
+    uint32_t n;
+    uint32_t starts[5];
+    uint32_t m[5];
+    uint32_t code_off[5];
+    uint32_t gamma_off[5];
+    uint32_t desc_off;
+    uint32_t lut_off;
+};
+
+struct vk_op_trellis_grp_rotout_push_constants {
+    uint32_t n;
+    uint32_t m[5];
+    uint32_t res_off[5];
+    uint32_t sign_off[5];
+    uint32_t scale_off[5];
+    uint32_t io_off[5];
+};
+
+struct vk_op_trellis_grp_copy_push_constants {
+    uint32_t n;
+    uint32_t src_off;
+};
+
+struct vk_op_trellis_rot_out_push_constants {
+    uint32_t m, n, rot, n_part, n_used, z_off, has_ids, has_io, ids_s0, ids_s1, dst_s1, dst_s2, io_s1, signs_s1;
+    uint32_t zstride, nsplit, n_tok;
+};
+struct vk_op_trellis_rows_push_constants {
+    uint32_t n, chunk, n_tok, scr_off;
+};
+struct vk_op_trellis_dct_push_constants {
+    uint32_t n, chunk, n_tok, scr_off;
+};
+struct vk_op_trellis_out_push_constants {
+    uint32_t n, chunk, n_tok, scr_off, dst_s1;
+};
+
 struct vk_op_gated_linear_attn_push_constants {
     uint32_t B;
     uint32_t T;
@@ -1359,3 +1463,25 @@ static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
         eps, 0.0f, (int32_t)num_partials,
     };
 }
+
+struct vk_op_get_rows_w1_push_constants {
+    uint32_t n;
+    uint32_t s0s;
+    uint32_t is;
+    uint32_t ds;
+};
+
+struct vk_row_mix_push_constants {
+    uint32_t k; uint32_t m; uint32_t n;
+    uint32_t s0; uint32_t s1; uint32_t s2; uint32_t batch;
+};
+
+struct vk_mat_sk_push_constants {
+    uint32_t k; uint32_t m; uint32_t n; uint32_t batch;
+    uint32_t ss1; uint32_t ss2; uint32_t do_sub;
+};
+
+struct vk_trellis_idx_pre_push_constants {
+    uint32_t m;
+    uint32_t n;
+};

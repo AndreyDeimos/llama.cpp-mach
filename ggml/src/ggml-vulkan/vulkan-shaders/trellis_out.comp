@@ -1,0 +1,49 @@
+#version 450
+
+// Trellis embedding gather, phase 3: per chunk, y = H_chunk(y), then dst = y * signs.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+#define WG 256u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n;
+    uint chunk;
+    uint n_tok;
+    uint scr_off;
+    uint dst_s1;
+};
+
+layout(binding = 0) readonly buffer SgBuf { uint8_t signs[]; };
+layout(binding = 1) buffer FBuf { float scr[]; };
+layout(binding = 2) buffer DstBuf { float dst[]; };
+
+shared float sh[256];
+
+#include "trellis_fwht.glsl"
+
+float sgn(const uint i) {
+    const uint b = uint(signs[i >> 3u]);
+    return ((b >> (7u - (i & 7u))) & 1u) != 0u ? 1.0f : -1.0f;
+}
+
+void main() {
+    const uint t      = gl_WorkGroupID.x;
+    const uint blkidx = gl_WorkGroupID.y;
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint base   = scr_off + 2u*t*n + n;
+
+    for (uint i = tid; i < chunk; i += WG) {
+        sh[i] = scr[base + blkidx*chunk + i];
+    }
+    barrier();
+    trellis_fwht_group(chunk, tid);
+    for (uint i = tid; i < chunk; i += WG) {
+        const uint idx = blkidx*chunk + i;
+        dst[t*dst_s1 + idx] = sh[i]*sgn(idx);
+    }
+}

@@ -1,0 +1,107 @@
+#version 450
+
+// Trellis matmul step 4: y = scale * sv * H_out(z) (* out) per slot and part, one block of the output rotation per workgroup.
+// NVFP4 matrices have no output rotation and no output signs: y = scale * z (* out).
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+#define WG 512u
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint m;
+    uint n;
+    uint rot;
+    uint n_part;
+    uint n_used;
+    uint z_off;
+    uint has_ids;
+    uint has_io;
+    uint ids_s0;
+    uint ids_s1;
+    uint dst_s1;
+    uint dst_s2;
+    uint io_s1;
+    uint signs_s1;
+    uint zstride;
+    uint nsplit;
+    uint n_tok;
+};
+
+layout(binding = 0) readonly buffer DBuf { int desc[]; };
+layout(binding = 1) readonly buffer SgBuf { uint8_t signs[]; };
+layout(binding = 2) readonly buffer ScBuf { float scale[]; };
+layout(binding = 3) readonly buffer IBuf { int ids[]; };
+layout(binding = 4) readonly buffer OBuf { float io[]; };
+layout(binding = 5) readonly buffer FBuf { float scr[]; };
+layout(binding = 6) buffer DstBuf { float dst[]; };
+
+shared float sh[4096];
+
+#include "trellis_fwht.glsl"
+
+float sgn(const uint byte_off, const uint i) {
+    const uint b = uint(signs[byte_off + (i >> 3u)]);
+    return ((b >> (7u - (i & 7u))) & 1u) != 0u ? 1.0f : -1.0f;
+}
+
+void main() {
+    const uint blk_idx = gl_WorkGroupID.x;
+    const uint sp      = gl_WorkGroupID.y;
+    const uint tid     = gl_LocalInvocationID.x;
+
+    const uint slot = sp / n_part;
+    const uint p    = sp % n_part;
+    const uint s    = slot % n_used;
+    const uint t    = slot / n_used;
+    const uint e    = has_ids != 0u ? uint(ids[s*ids_s0 + t*ids_s1]) : 0u;
+    const uint im   = e*n_part + p;
+
+    const bool nvfp4 = desc[im*8u + 0u] == 2;
+    const bool do_rot = rot > 1u && !nvfp4;
+    const uint blk   = do_rot ? rot : 4096u;
+    const uint r0    = blk_idx*blk;
+    const uint zbase = z_off + sp*m;
+    const uint obase = s*dst_s1 + t*dst_s2 + p*m;
+    const float sc   = scale[im];
+
+    const uint sv_base = im*signs_s1 + n/8u;
+
+    if (!do_rot) {
+        for (uint r = r0 + tid; r < min(r0 + blk, m); r += WG) {
+            float zv = scr[zbase + r];
+            for (uint zs = 1u; zs < nsplit; ++zs) {
+                zv += scr[zbase + r + zs*zstride];
+            }
+            float v = sc*zv;
+            if (!nvfp4) {
+                v *= sgn(sv_base, r);
+            }
+            if (has_io != 0u) {
+                v *= io[e*io_s1 + n + p*m + r];
+            }
+            dst[obase + r] = v;
+        }
+        return;
+    }
+    for (uint i = tid; i < blk; i += WG) {
+        float zv = scr[zbase + r0 + i];
+        for (uint zs = 1u; zs < nsplit; ++zs) {
+            zv += scr[zbase + r0 + i + zs*zstride];
+        }
+        sh[i] = zv;
+    }
+    barrier();
+    trellis_fwht_group(blk, tid);
+    for (uint i = tid; i < blk; i += WG) {
+        const uint r = r0 + i;
+        float v = sc*sh[i]*sgn(sv_base, r);
+        if (has_io != 0u) {
+            v *= io[e*io_s1 + n + p*m + r];
+        }
+        dst[obase + r] = v;
+    }
+}

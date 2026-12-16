@@ -1,0 +1,37 @@
+#version 450
+
+// Trellis embedding gather, phase 2: y[j*chunk + i] = sum_k dct(k, j) * hat[k*chunk + i] (DCT-III across chunks).
+
+#extension GL_EXT_control_flow_attributes : require
+
+#define WG 256u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n;
+    uint chunk;
+    uint n_tok;
+    uint scr_off;
+};
+
+layout(binding = 0) buffer FBuf { float scr[]; };
+
+void main() {
+    const uint t   = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nc  = n/chunk;
+    const uint base = scr_off + 2u*t*n;
+
+    for (uint idx = tid; idx < n; idx += WG) {
+        const uint j = idx/chunk;
+        const uint i = idx % chunk;
+        float acc = 0.0f;
+        for (uint k = 0u; k < nc; ++k) {
+            const float ck = k == 0u ? sqrt(1.0f/float(nc)) : sqrt(2.0f/float(nc));
+            const float d = ck*cos(3.141592653589793f*float(k)*(float(j) + 0.5f)/float(nc));
+            acc += d*scr[base + k*chunk + i];
+        }
+        scr[base + n + idx] = acc;
+    }
+}

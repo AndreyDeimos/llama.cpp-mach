@@ -1,0 +1,66 @@
+#version 450
+
+// Precompute HASH-bits4 LUT index bytes for a dense trellis matrix.
+// Output layout: for strip a, tile b, row i, 16 index bytes are one uvec4 at
+// uint index ((a*Nb + b)*64 + i*4), i.e. uvec4 index ((a*Nb+b)*16 + i).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint m;
+    uint n;
+} p;
+
+layout(binding = 0) readonly buffer CBuf { uint codes32[]; };
+layout(binding = 1) readonly buffer DBuf { int desc[]; };
+layout(binding = 2) writeonly buffer OBuf { uint outw[]; };
+
+void main() {
+    const uint t = gl_GlobalInvocationID.x;
+    const uint Mb = p.m/16u;
+    const uint Nb = p.n/16u;
+    if (t >= Mb*Nb*16u) {
+        return;
+    }
+    const uint i = t & 15u;
+    const uint rem = t >> 4u;
+    const uint a = rem / Nb;
+    const uint b = rem - a*Nb;
+    const uint cbase = uint(desc[2u]);
+    const uint a0 = uint(desc[4u]);
+    const uint a1 = uint(desc[5u]);
+    const uint A0 = a0 << 16u;
+    const uint A1 = a1 << 16u;
+    const uint words32 = 32u;
+    const uint q0 = i*2u;
+    const uint ix0 = q0;
+    const uint ix1 = q0 + 1u;
+    const uint ix2 = (q0 + 2u) >= words32 ? (q0 + 2u - words32) : (q0 + 2u);
+    const uint base = (cbase >> 1u) + (a*Nb + b)*words32;
+    const uint R0 = codes32[base + ix0];
+    const uint R1 = codes32[base + ix1];
+    const uint R2 = codes32[base + ix2];
+    const uint u0 = (R0 << 16u) | (R0 >> 16u);
+    const uint u1 = (R1 << 16u) | (R1 >> 16u);
+    const uint u2 = (R2 << 16u) | (R2 >> 16u);
+        const uint w0 = ((((u0 >> 16u))*A0) >> 26u) + ((((u0 >> 16u))*A1) >> 26u);
+        const uint w1 = ((((u0 >> 12u))*A0) >> 26u) + ((((u0 >> 12u))*A1) >> 26u);
+        const uint w2 = ((((u0 >> 8u))*A0) >> 26u) + ((((u0 >> 8u))*A1) >> 26u);
+        const uint w3 = ((((u0 >> 4u))*A0) >> 26u) + ((((u0 >> 4u))*A1) >> 26u);
+        const uint w4 = (((u0)*A0) >> 26u) + (((u0)*A1) >> 26u);
+        const uint w5 = (((((u0 << 4u) | (u1 >> 28u)))*A0) >> 26u) + (((((u0 << 4u) | (u1 >> 28u)))*A1) >> 26u);
+        const uint w6 = (((((u0 << 8u) | (u1 >> 24u)))*A0) >> 26u) + (((((u0 << 8u) | (u1 >> 24u)))*A1) >> 26u);
+        const uint w7 = (((((u0 << 12u) | (u1 >> 20u)))*A0) >> 26u) + (((((u0 << 12u) | (u1 >> 20u)))*A1) >> 26u);
+        const uint w8 = ((((u1 >> 16u))*A0) >> 26u) + ((((u1 >> 16u))*A1) >> 26u);
+        const uint w9 = ((((u1 >> 12u))*A0) >> 26u) + ((((u1 >> 12u))*A1) >> 26u);
+        const uint w10 = ((((u1 >> 8u))*A0) >> 26u) + ((((u1 >> 8u))*A1) >> 26u);
+        const uint w11 = ((((u1 >> 4u))*A0) >> 26u) + ((((u1 >> 4u))*A1) >> 26u);
+        const uint w12 = (((u1)*A0) >> 26u) + (((u1)*A1) >> 26u);
+        const uint w13 = (((((u1 << 4u) | (u2 >> 28u)))*A0) >> 26u) + (((((u1 << 4u) | (u2 >> 28u)))*A1) >> 26u);
+        const uint w14 = (((((u1 << 8u) | (u2 >> 24u)))*A0) >> 26u) + (((((u1 << 8u) | (u2 >> 24u)))*A1) >> 26u);
+        const uint w15 = (((((u1 << 12u) | (u2 >> 20u)))*A0) >> 26u) + (((((u1 << 12u) | (u2 >> 20u)))*A1) >> 26u);
+    const uint ob = (a*Nb + b)*64u + i*4u;
+    outw[ob + 0u] = w0 | (w1 << 8u) | (w2 << 16u) | (w3 << 24u);
+    outw[ob + 1u] = w4 | (w5 << 8u) | (w6 << 16u) | (w7 << 24u);
+    outw[ob + 2u] = w8 | (w9 << 8u) | (w10 << 16u) | (w11 << 24u);
+    outw[ob + 3u] = w12 | (w13 << 8u) | (w14 << 16u) | (w15 << 24u);
+}

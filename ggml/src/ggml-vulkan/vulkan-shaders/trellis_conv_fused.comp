@@ -1,0 +1,26 @@
+#version 450
+#define WG 256u
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant, std430) uniform Parameters {
+    uint n_channels;
+    float scale_s;
+    float scale_b;
+};
+layout(binding = 0) readonly buffer PastBuf { float past[]; };
+layout(binding = 1) readonly buffer CurBuf { float cur[]; };
+layout(binding = 2) readonly buffer WBuf { float w[]; };
+layout(binding = 3) writeonly buffer DstBuf { float dst[]; };
+layout(binding = 4) writeonly buffer StateBuf { float state[]; };
+void main() {
+    const uint c = gl_WorkGroupID.x*WG + gl_LocalInvocationID.x;
+    if (c >= n_channels) return;
+    const float x0 = past[c*3u + 0u];
+    const float x1 = past[c*3u + 1u];
+    const float x2 = past[c*3u + 2u];
+    const float x3 = cur[c];
+    const float acc = w[c*4u+0u]*x0 + w[c*4u+1u]*x1 + w[c*4u+2u]*x2 + w[c*4u+3u]*x3;
+    dst[c] = (acc + x3)*scale_s + scale_b;
+    state[c*3u + 0u] = x1;
+    state[c*3u + 1u] = x2;
+    state[c*3u + 2u] = x3;
+}

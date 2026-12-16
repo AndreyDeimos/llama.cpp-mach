@@ -1,0 +1,213 @@
+#version 450
+
+// Specialized dense single-slot decode for the Majorana-1 dense matrices
+// (kind 0 HASH, bits 4, a0=27256, a1=34255, colg=0, cbase=0, n_part=1):
+// 4 strips per workgroup, contiguous tile split over grid.z, x slice in shared,
+// 32-copy per-lane LUT table (conflict free).
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define WG 256u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint m;
+    uint n;
+    uint n_part;
+    uint n_groups;
+    uint xr_off;
+    uint z_off;
+    uint has_rbs;
+    uint rbs_g;
+    uint has_ids;
+    uint n_used;
+    uint n_tok;
+    uint pad;
+};
+
+layout(binding = 0) readonly buffer CBuf { uint codes32[]; };
+layout(binding = 1) readonly buffer DBuf { int desc[]; };
+layout(binding = 2) readonly buffer GBuf { float16_t gamma[]; };
+layout(binding = 3) readonly buffer LBuf { float16_t lut[]; };
+layout(binding = 4) readonly buffer RBuf { float rbs[]; };
+layout(binding = 5) readonly buffer SBuf { int scr_i[]; };
+layout(binding = 6) buffer FBuf { float scr_f[]; };
+layout(binding = 7) readonly buffer F4Buf { vec4 scr_f4[]; };
+
+shared float slh[4064];
+shared vec4 shx4[384];
+shared float red[4][8][16];
+
+uint fshl(const uint lo, const uint hi, const uint s) {
+    return s == 0u ? lo : ((lo << s) | (hi >> (32u - s)));
+}
+
+void main() {
+    const uint gx  = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint p   = gl_WorkGroupID.y;
+    const uint zidx = gl_WorkGroupID.z;
+    const uint Mb  = m/16u;
+    const uint Nb  = n/16u;
+    const uint S   = pad == 0u ? 1u : pad;
+    const uint tps = (Nb + S - 1u)/S;
+    const uint b_beg = zidx*tps;
+    const uint b_end = min(Nb, b_beg + tps);
+    if (b_beg >= Nb || p != 0u) {
+        return;
+    }
+    const uint lbase = uint(desc[3u]);
+    for (uint w = tid; w < 127u*32u; w += WG) {
+        slh[w] = float(lut[lbase + (w >> 5u)]);
+    }
+    const uint xbase = (xr_off + b_beg*16u) >> 2u;
+    const uint n4s = (b_end - b_beg)*4u;
+    for (uint k2 = tid; k2 < n4s; k2 += WG) {
+        shx4[k2] = scr_f4[xbase + k2];
+    }
+    barrier();
+
+    const uint tl = tid >> 4u;
+    const uint i  = tid & 15u;
+    const uint b0 = b_beg + tl;
+    const uint a0s = gx*4u;
+    const uint a1s = a0s + 1u;
+    const uint a2s = a0s + 2u;
+    const uint a3s = a0s + 3u;
+    const uint words32 = 32u;
+    const uint p0 = i*64u;
+    const uint q0 = p0 >> 5u;
+    const uint ix0 = q0;
+    const uint ix1 = q0 + 1u;
+    const uint ix2 = (q0 + 2u) >= words32 ? (q0 + 2u - words32) : (q0 + 2u);
+    uint R0 = 0u, R1 = 0u, R2 = 0u, S0 = 0u, S1 = 0u, S2 = 0u;
+    uint T0 = 0u, T1 = 0u, T2 = 0u, U0 = 0u, U1 = 0u, U2 = 0u;
+    if (b0 < b_end) { const uint wb_ = (a0s*Nb + b0)*words32;
+      R0 = codes32[wb_ + ix0]; R1 = codes32[wb_ + ix1]; R2 = codes32[wb_ + ix2]; }
+    if (b0 < b_end) { const uint wb_ = (a1s*Nb + b0)*words32;
+      S0 = codes32[wb_ + ix0]; S1 = codes32[wb_ + ix1]; S2 = codes32[wb_ + ix2]; }
+    if (b0 < b_end) { const uint wb_ = (a2s*Nb + b0)*words32;
+      T0 = codes32[wb_ + ix0]; T1 = codes32[wb_ + ix1]; T2 = codes32[wb_ + ix2]; }
+    if (b0 < b_end) { const uint wb_ = (a3s*Nb + b0)*words32;
+      U0 = codes32[wb_ + ix0]; U1 = codes32[wb_ + ix1]; U2 = codes32[wb_ + ix2]; }
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (uint b = b0; b < b_end; b += 16u) {
+        const uint nb = b + 16u;
+        const uint bn = nb < b_end ? nb : b;
+        const uint xo = (b - b_beg)*4u;
+    {
+        const uint swi = a0s + b;
+        const uint wvi = swi < Nb ? Mb + Nb - 1u - swi : Mb + Nb - 2u - swi;
+        const float gs = float(gamma[wvi]);
+        const uint v0 = (R0 << 16u) | (R0 >> 16u);
+        const uint v1 = (R1 << 16u) | (R1 >> 16u);
+        const uint v2 = (R2 << 16u) | (R2 >> 16u);
+        const uint sh = p0 & 31u;
+        const uint u0 = fshl(v0, v1, sh);
+        const uint u1 = fshl(v1, v2, sh);
+        const uint u2 = v2 << sh;
+        const uint A0 = 27256u << 16u;
+        const uint A1 = 34255u << 16u;
+        if (nb < b_end) { const uint wb_ = (a0s*Nb + bn)*words32;
+          R0 = codes32[wb_ + ix0]; R1 = codes32[wb_ + ix1]; R2 = codes32[wb_ + ix2]; }
+        acc0 += dot(vec4(slh[((((((u0 >> 16u))*A0) >> 26u) + ((((u0 >> 16u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 12u))*A0) >> 26u) + ((((u0 >> 12u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 8u))*A0) >> 26u) + ((((u0 >> 8u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 4u))*A0) >> 26u) + ((((u0 >> 4u))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 0u])*gs;
+        acc0 += dot(vec4(slh[(((((u0)*A0) >> 26u) + (((u0)*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 4u) | (u1 >> 28u)))*A0) >> 26u) + (((((u0 << 4u) | (u1 >> 28u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 8u) | (u1 >> 24u)))*A0) >> 26u) + (((((u0 << 8u) | (u1 >> 24u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 12u) | (u1 >> 20u)))*A0) >> 26u) + (((((u0 << 12u) | (u1 >> 20u)))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 1u])*gs;
+        acc0 += dot(vec4(slh[((((((u1 >> 16u))*A0) >> 26u) + ((((u1 >> 16u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 12u))*A0) >> 26u) + ((((u1 >> 12u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 8u))*A0) >> 26u) + ((((u1 >> 8u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 4u))*A0) >> 26u) + ((((u1 >> 4u))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 2u])*gs;
+        acc0 += dot(vec4(slh[(((((u1)*A0) >> 26u) + (((u1)*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 4u) | (u2 >> 28u)))*A0) >> 26u) + (((((u1 << 4u) | (u2 >> 28u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 8u) | (u2 >> 24u)))*A0) >> 26u) + (((((u1 << 8u) | (u2 >> 24u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 12u) | (u2 >> 20u)))*A0) >> 26u) + (((((u1 << 12u) | (u2 >> 20u)))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 3u])*gs;
+            
+    }
+    {
+        const uint swi = a1s + b;
+        const uint wvi = swi < Nb ? Mb + Nb - 1u - swi : Mb + Nb - 2u - swi;
+        const float gs = float(gamma[wvi]);
+        const uint v0 = (S0 << 16u) | (S0 >> 16u);
+        const uint v1 = (S1 << 16u) | (S1 >> 16u);
+        const uint v2 = (S2 << 16u) | (S2 >> 16u);
+        const uint sh = p0 & 31u;
+        const uint u0 = fshl(v0, v1, sh);
+        const uint u1 = fshl(v1, v2, sh);
+        const uint u2 = v2 << sh;
+        const uint A0 = 27256u << 16u;
+        const uint A1 = 34255u << 16u;
+        if (nb < b_end) { const uint wb_ = (a1s*Nb + bn)*words32;
+          S0 = codes32[wb_ + ix0]; S1 = codes32[wb_ + ix1]; S2 = codes32[wb_ + ix2]; }
+        acc1 += dot(vec4(slh[((((((u0 >> 16u))*A0) >> 26u) + ((((u0 >> 16u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 12u))*A0) >> 26u) + ((((u0 >> 12u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 8u))*A0) >> 26u) + ((((u0 >> 8u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 4u))*A0) >> 26u) + ((((u0 >> 4u))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 0u])*gs;
+        acc1 += dot(vec4(slh[(((((u0)*A0) >> 26u) + (((u0)*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 4u) | (u1 >> 28u)))*A0) >> 26u) + (((((u0 << 4u) | (u1 >> 28u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 8u) | (u1 >> 24u)))*A0) >> 26u) + (((((u0 << 8u) | (u1 >> 24u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 12u) | (u1 >> 20u)))*A0) >> 26u) + (((((u0 << 12u) | (u1 >> 20u)))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 1u])*gs;
+        acc1 += dot(vec4(slh[((((((u1 >> 16u))*A0) >> 26u) + ((((u1 >> 16u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 12u))*A0) >> 26u) + ((((u1 >> 12u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 8u))*A0) >> 26u) + ((((u1 >> 8u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 4u))*A0) >> 26u) + ((((u1 >> 4u))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 2u])*gs;
+        acc1 += dot(vec4(slh[(((((u1)*A0) >> 26u) + (((u1)*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 4u) | (u2 >> 28u)))*A0) >> 26u) + (((((u1 << 4u) | (u2 >> 28u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 8u) | (u2 >> 24u)))*A0) >> 26u) + (((((u1 << 8u) | (u2 >> 24u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 12u) | (u2 >> 20u)))*A0) >> 26u) + (((((u1 << 12u) | (u2 >> 20u)))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 3u])*gs;
+            
+    }
+    {
+        const uint swi = a2s + b;
+        const uint wvi = swi < Nb ? Mb + Nb - 1u - swi : Mb + Nb - 2u - swi;
+        const float gs = float(gamma[wvi]);
+        const uint v0 = (T0 << 16u) | (T0 >> 16u);
+        const uint v1 = (T1 << 16u) | (T1 >> 16u);
+        const uint v2 = (T2 << 16u) | (T2 >> 16u);
+        const uint sh = p0 & 31u;
+        const uint u0 = fshl(v0, v1, sh);
+        const uint u1 = fshl(v1, v2, sh);
+        const uint u2 = v2 << sh;
+        const uint A0 = 27256u << 16u;
+        const uint A1 = 34255u << 16u;
+        if (nb < b_end) { const uint wb_ = (a2s*Nb + bn)*words32;
+          T0 = codes32[wb_ + ix0]; T1 = codes32[wb_ + ix1]; T2 = codes32[wb_ + ix2]; }
+        acc2 += dot(vec4(slh[((((((u0 >> 16u))*A0) >> 26u) + ((((u0 >> 16u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 12u))*A0) >> 26u) + ((((u0 >> 12u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 8u))*A0) >> 26u) + ((((u0 >> 8u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 4u))*A0) >> 26u) + ((((u0 >> 4u))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 0u])*gs;
+        acc2 += dot(vec4(slh[(((((u0)*A0) >> 26u) + (((u0)*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 4u) | (u1 >> 28u)))*A0) >> 26u) + (((((u0 << 4u) | (u1 >> 28u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 8u) | (u1 >> 24u)))*A0) >> 26u) + (((((u0 << 8u) | (u1 >> 24u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 12u) | (u1 >> 20u)))*A0) >> 26u) + (((((u0 << 12u) | (u1 >> 20u)))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 1u])*gs;
+        acc2 += dot(vec4(slh[((((((u1 >> 16u))*A0) >> 26u) + ((((u1 >> 16u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 12u))*A0) >> 26u) + ((((u1 >> 12u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 8u))*A0) >> 26u) + ((((u1 >> 8u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 4u))*A0) >> 26u) + ((((u1 >> 4u))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 2u])*gs;
+        acc2 += dot(vec4(slh[(((((u1)*A0) >> 26u) + (((u1)*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 4u) | (u2 >> 28u)))*A0) >> 26u) + (((((u1 << 4u) | (u2 >> 28u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 8u) | (u2 >> 24u)))*A0) >> 26u) + (((((u1 << 8u) | (u2 >> 24u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 12u) | (u2 >> 20u)))*A0) >> 26u) + (((((u1 << 12u) | (u2 >> 20u)))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 3u])*gs;
+            
+    }
+    {
+        const uint swi = a3s + b;
+        const uint wvi = swi < Nb ? Mb + Nb - 1u - swi : Mb + Nb - 2u - swi;
+        const float gs = float(gamma[wvi]);
+        const uint v0 = (U0 << 16u) | (U0 >> 16u);
+        const uint v1 = (U1 << 16u) | (U1 >> 16u);
+        const uint v2 = (U2 << 16u) | (U2 >> 16u);
+        const uint sh = p0 & 31u;
+        const uint u0 = fshl(v0, v1, sh);
+        const uint u1 = fshl(v1, v2, sh);
+        const uint u2 = v2 << sh;
+        const uint A0 = 27256u << 16u;
+        const uint A1 = 34255u << 16u;
+        if (nb < b_end) { const uint wb_ = (a3s*Nb + bn)*words32;
+          U0 = codes32[wb_ + ix0]; U1 = codes32[wb_ + ix1]; U2 = codes32[wb_ + ix2]; }
+        acc3 += dot(vec4(slh[((((((u0 >> 16u))*A0) >> 26u) + ((((u0 >> 16u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 12u))*A0) >> 26u) + ((((u0 >> 12u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 8u))*A0) >> 26u) + ((((u0 >> 8u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u0 >> 4u))*A0) >> 26u) + ((((u0 >> 4u))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 0u])*gs;
+        acc3 += dot(vec4(slh[(((((u0)*A0) >> 26u) + (((u0)*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 4u) | (u1 >> 28u)))*A0) >> 26u) + (((((u0 << 4u) | (u1 >> 28u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 8u) | (u1 >> 24u)))*A0) >> 26u) + (((((u0 << 8u) | (u1 >> 24u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u0 << 12u) | (u1 >> 20u)))*A0) >> 26u) + (((((u0 << 12u) | (u1 >> 20u)))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 1u])*gs;
+        acc3 += dot(vec4(slh[((((((u1 >> 16u))*A0) >> 26u) + ((((u1 >> 16u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 12u))*A0) >> 26u) + ((((u1 >> 12u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 8u))*A0) >> 26u) + ((((u1 >> 8u))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[((((((u1 >> 4u))*A0) >> 26u) + ((((u1 >> 4u))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 2u])*gs;
+        acc3 += dot(vec4(slh[(((((u1)*A0) >> 26u) + (((u1)*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 4u) | (u2 >> 28u)))*A0) >> 26u) + (((((u1 << 4u) | (u2 >> 28u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 8u) | (u2 >> 24u)))*A0) >> 26u) + (((((u1 << 8u) | (u2 >> 24u)))*A1) >> 26u)) << 5u) | (tid & 31u)], slh[(((((((u1 << 12u) | (u2 >> 20u)))*A0) >> 26u) + (((((u1 << 12u) | (u2 >> 20u)))*A1) >> 26u)) << 5u) | (tid & 31u)]), shx4[xo + 3u])*gs;
+            
+    }
+
+    }
+    acc0 += subgroupShuffleXor(acc0, 16u);
+    acc1 += subgroupShuffleXor(acc1, 16u);
+    acc2 += subgroupShuffleXor(acc2, 16u);
+    acc3 += subgroupShuffleXor(acc3, 16u);
+    if ((tl & 1u) == 0u) {
+        red[0][tl >> 1u][i] = acc0;
+        red[1][tl >> 1u][i] = acc1;
+        red[2][tl >> 1u][i] = acc2;
+        red[3][tl >> 1u][i] = acc3;
+    }
+    barrier();
+    if (tid < 64u) {
+        const uint rs = tid >> 4u;
+        const uint ri = tid & 15u;
+        float sum = 0.0f;
+        [[unroll]] for (uint w2 = 0u; w2 < 8u; ++w2) {
+            sum += red[rs][w2][ri];
+        }
+        const uint zo = z_off + zidx*m + (a0s + rs)*16u + ri;
+        scr_f[zo] = sum;
+    }
+}

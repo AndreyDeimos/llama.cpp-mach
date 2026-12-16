@@ -1,0 +1,39 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#define WG 512u
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant, std430) uniform Parameters {
+    uint n;
+    uint sign_off[5];
+    uint io_off[5];
+};
+layout(binding = 0) readonly buffer SgBuf { uint8_t signs[]; };
+layout(binding = 1) readonly buffer IBuf { float io[]; };
+layout(binding = 2) readonly buffer XBuf { float x[]; };
+layout(binding = 3) buffer FBuf { float scr[]; };
+shared float sh[4096];
+#include "trellis_fwht.glsl"
+void main() {
+    const uint gx = gl_WorkGroupID.x;
+    const uint mem = gx / 3u;
+    const uint bidx = gx % 3u;
+    const uint c0 = bidx*768u;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sb_off = sign_off[mem];
+    const uint io_off_ = io_off[mem];
+    for (uint i = tid; i < 768u; i += WG) {
+        const uint c = c0 + i;
+        const uint sb = uint(signs[sb_off + (c >> 3u)]);
+        const float sg = ((sb >> (7u - (c & 7u))) & 1u) != 0u ? 1.0f : -1.0f;
+        sh[i] = x[c]*io[io_off_ + c]*sg;
+    }
+    barrier();
+    trellis_fwht_group(768u, tid);
+    for (uint i = tid; i < 768u; i += WG) {
+        scr[mem*2304u + c0 + i] = sh[i];
+    }
+}

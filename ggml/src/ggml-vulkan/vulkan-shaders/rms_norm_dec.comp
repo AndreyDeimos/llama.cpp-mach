@@ -1,0 +1,65 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+// Specialized decode rms_norm for ncols == 2304, 1..8 rows: same 512-thread block and
+// subgroup reduction order as rms_norm.comp, so the result matches the general kernel bit for bit.
+#define WG 512u
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant, std430) uniform Parameters {
+    uint ncols;
+    float eps;
+    uint do_mul;
+};
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer B { float b[]; };
+layout(binding = 2) writeonly buffer D { float d[]; };
+shared float sumsh[512];
+void main() {
+    const uint ncols = ncols;
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint base = row*ncols;
+    float v[5];
+    float w[5];
+    float sum = 0.0f;
+    if (do_mul != 0u) {
+        [[unroll]] for (uint k = 0u; k < 5u; ++k) {
+            const uint c = tid + k*WG;
+            float xi = 0.0f;
+            if (c < ncols) { v[k] = a[base + c]; xi = v[k]; w[k] = b[c]; }
+            sum += xi*xi;
+        }
+    } else {
+        [[unroll]] for (uint k = 0u; k < 5u; ++k) {
+            const uint c = tid + k*WG;
+            float xi = 0.0f;
+            if (c < ncols) { v[k] = a[base + c]; xi = v[k]; }
+            sum += xi*xi;
+        }
+    }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) sumsh[gl_SubgroupID] = sum;
+    barrier();
+    float t = 0.0f;
+    if (gl_NumSubgroups <= 4) {
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) t += sumsh[i];
+    } else {
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) t += sumsh[i];
+        t = subgroupAdd(t);
+    }
+    const float tot = t;
+    const float mean = tot / float(ncols);
+    const float sc = inversesqrt(mean + eps);
+    if (do_mul != 0u) {
+        [[unroll]] for (uint k = 0u; k < 5u; ++k) {
+            const uint c = tid + k*WG;
+            if (c < ncols) d[base + c] = sc * v[k] * w[k];
+        }
+    } else {
+        [[unroll]] for (uint k = 0u; k < 5u; ++k) {
+            const uint c = tid + k*WG;
+            if (c < ncols) d[base + c] = sc * v[k];
+        }
+    }
+}

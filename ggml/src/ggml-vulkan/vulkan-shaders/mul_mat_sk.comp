@@ -1,0 +1,62 @@
+#version 450
+
+// Small-K (k == 16) batched MUL_MAT + fused broadcast SUB epilogue:
+//   D[m, n, b] = sum_{i<16} A[i, m] * B[i, n, b]  (- S[0, n, b])
+// One thread owns one m row and loops over the whole batch: A is loaded once
+// into registers per thread, B/S reads are warp-uniform broadcasts, and D
+// stores are coalesced along m. A workgroup covers 256 m rows for one n.
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform P {
+    uint k;
+    uint m;
+    uint n;
+    uint batch;
+    uint ss1;
+    uint ss2;
+    uint do_sub;
+} p;
+
+layout(binding = 0) readonly buffer A { float data_a[]; };
+layout(binding = 1) readonly buffer B { float data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(binding = 3) readonly buffer S { float data_s[]; };
+
+shared float bsh[2048];
+
+void main() {
+    const uint r = gl_WorkGroupID.x*256u + gl_LocalInvocationID.x;
+    const uint j = gl_WorkGroupID.y;
+    const bool vr = r < p.m;
+    float av[16];
+    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+        av[i] = vr ? data_a[i + 16u*r] : 0.0f;
+    }
+    const uint tid = gl_LocalInvocationID.x;
+    const uint elems = 16u*p.batch;
+    for (uint e = tid; e < elems; e += 256u) {
+        const uint bi = e & 15u;
+        const uint bt = e >> 4u;
+        bsh[e] = data_b[16u*j + bi + 16u*p.n*bt];
+    }
+    barrier();
+    const uint d0 = r + p.m*j;
+    const uint dstep = p.m*p.n;
+    const uint s0 = j*p.ss1;
+    for (uint t = 0u; t < p.batch; ++t) {
+        const uint bs = 16u*t;
+        float acc = 0.0f;
+        [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+            acc = fma(av[i], bsh[bs + i], acc);
+        }
+        if (p.do_sub != 0u) {
+            acc -= data_s[s0 + t*p.ss2];
+        }
+        if (vr) {
+            data_d[d0 + t*dstep] = acc;
+        }
+    }
+}

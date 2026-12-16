@@ -1,0 +1,21 @@
+#version 450
+
+// Fast copy for views shaped [1, L, R] (dim0 == 1, dim3 == 1) with an
+// arbitrary element stride along dim1, into a contiguous dst of the same shape.
+// One thread per (i1, row); no integer division.
+
+#include "types.glsl"
+#include "generic_unary_head.glsl"
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint i1  = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    if (i1 >= p.ne01 || row >= p.ne02 * p.ne03) {
+        return;
+    }
+    const uint src_off = get_aoffset() + i1 * p.nb01 + (row < p.ne02 ? row * p.nb02 : row * p.nb03);
+    const uint dst_off = get_doffset() + i1 + row * p.ne01;
+    data_d[dst_off] = D_TYPE(data_a[src_off]);
+}

@@ -926,6 +926,8 @@ void process_shaders() {
     string_to_spv("cpy_f32_i32", "copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "int"}});
     string_to_spv("cpy_i32_f32", "copy.comp", {{"A_TYPE", "int"}, {"D_TYPE", "float"}});
 
+    string_to_spv("cpy_transpose_small0_32", "copy_transpose_small.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
+    string_to_spv("cpy_strided_rows_32", "copy_strided_rows.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
     string_to_spv("cpy_transpose_16", "copy_transpose.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}, {"SH_TYPE", "uint"}});
     string_to_spv("cpy_transpose_32", "copy_transpose.comp", {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}, {"SH_TYPE", "uint"}});
     string_to_spv("cpy_transpose_f32_f16", "copy_transpose.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}, {"SH_TYPE", "float"}});
@@ -1045,7 +1047,7 @@ void process_shaders() {
         if (t == "bf16") {
             mul_dict["DATA_B_BF16"] = "1";
         }
-        for (const std::string op : {"gelu", "sigmoid", "silu", "softplus"}) {
+        for (const std::string op : {"gelu", "sigmoid", "silu", "softplus", "tanh"}) {
             string_to_spv(op + "_mul_" + t, "unary.comp", merge_maps(mul_dict, {{"OP", "op_" + op}}));
         }
     }
@@ -1060,6 +1062,8 @@ void process_shaders() {
     string_to_spv("add1_f32_f32",   "add1.comp",        {{"A_TYPE", "float"},       {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
     string_to_spv("arange_f32",     "arange.comp",      {{"A_TYPE", "float"},       {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
     string_to_spv("fill_f32",       "fill.comp",        {{"D_TYPE", "float"},       {"FLOAT_TYPE", "float"}});
+    string_to_spv("row_mix_f32", "row_mix.comp", {});
+    string_to_spv("mul_mat_sk_f32", "mul_mat_sk.comp", {});
     string_to_spv("fill_f16",       "fill.comp",        {{"D_TYPE", "float16_t"},   {"FLOAT_TYPE", "float"}});
     string_to_spv("sleep",          "sleep.comp",       {});
 
@@ -1189,6 +1193,47 @@ void process_shaders() {
     string_to_spv("mach1_da_embed_mask_f32", "mach1_da_embed_mask.comp", {});
     string_to_spv("mach1_da_embed_copy_f32", "mach1_da_embed_copy.comp", {});
     string_to_spv("mach1_int_mm_f32",     "mach1_int_mm.comp",     {});
+    string_to_spv("matvec_k64_f16", "matvec_k64_f16.comp", {});
+    string_to_spv("matvec_smallm2304_f16", "matvec_smallm_f16.comp", {{"XMAX", "2304"}});
+    string_to_spv("matvec_smallm4608_f16", "matvec_smallm_f16.comp", {{"XMAX", "4608"}});
+    string_to_spv("trellis_situ_f32", "trellis_situ.comp", {});
+    string_to_spv("trellis_conv_fused_f32", "trellis_conv_fused.comp", {});
+    string_to_spv("l2_scale_f32", "l2_scale.comp", {});
+    string_to_spv("ctrl_tail_f32", "ctrl_tail.comp", {});
+    string_to_spv("control_norm2_f32", "control_norm2.comp", {});
+    string_to_spv("sigmul_fused_f32", "sigmul_fused.comp", {});
+    string_to_spv("trellis_conv_fused_res_f32", "trellis_conv_fused_res.comp", {});
+    string_to_spv("rms_norm_dec_f32", "rms_norm_dec.comp", {});
+    string_to_spv("trellis_group_f32",    "trellis_group.comp",    {});
+    string_to_spv("trellis_rot_in_f32",   "trellis_rot_in.comp",   {});
+    string_to_spv("trellis_rot_in_w_f32", "trellis_rot_in_w.comp", {});
+    string_to_spv("trellis_walk_f32",     "trellis_walk.comp",     {});
+    string_to_spv("trellis_walk_loop_f32","trellis_walk.comp",     {{"GROUP_LOOP_GROUPS", "1"}});
+    string_to_spv("trellis_walk_dec3_f32", "trellis_walk_dec3.comp", {});
+    string_to_spv("trellis_walk_dec3_loop_f32", "trellis_walk_dec3.comp", {{"GROUP_LOOP_GROUPS", "1"}});
+    string_to_spv("trellis_walk_dec3_act_f32", "trellis_walk_dec3.comp", {{"ACTIVE_LIST", "1"}});
+    string_to_spv("trellis_walk_dec3_moe_high_f32", "trellis_walk_dec3.comp", {{"MOE_HIGH", "1"}});
+    string_to_spv("trellis_walk_dec3_dense_f32", "trellis_walk_dec3.comp", {{"DENSE_ONLY", "1"}});
+    string_to_spv("trellis_walk_dec3_dense4_f32", "trellis_walk_dec3.comp", {{"DENSE_ONLY", "1"}, {"DENSE4_ONLY", "1"}});
+    string_to_spv("trellis_grp_rotin_f32", "trellis_grp_rotin.comp", {});
+    string_to_spv("trellis_grp_walk_f32", "trellis_grp_walk.comp", {});
+    string_to_spv("trellis_grp_rotout_f32", "trellis_grp_rotout.comp", {});
+    string_to_spv("trellis_grp_copy_f32", "trellis_grp_copy.comp", {});
+    string_to_spv("trellis_idx_pre_f32", "trellis_idx_pre.comp", {});
+    string_to_spv("trellis_walk_idx_f32", "trellis_walk_idx.comp", {});
+    string_to_spv("trellis_walk_dec4_f32", "trellis_walk_dec4.comp", {});
+    string_to_spv("get_rows_w1_f32", "get_rows_w1.comp", {});
+    string_to_spv("trellis_walk_mma",     "trellis_walk_mma.comp", {}, true, true);
+    string_to_spv("trellis_walk_mma_h",   "trellis_walk_mma_h.comp", {}, true, true);
+    string_to_spv("trellis_walk_mma_f",   "trellis_walk_mma_f.comp", {}, true, true);
+    string_to_spv("trellis_walk_mma_d2",  "trellis_walk_mma_d2.comp", {}, true, true);
+    string_to_spv("trellis_walk_mma_d4",  "trellis_walk_mma_d4.comp", {}, true, true);
+    string_to_spv("trellis_walk_mma_d8",  "trellis_walk_mma_d8.comp", {}, true, true);
+    string_to_spv("trellis_rot_out_f32",  "trellis_rot_out.comp",  {});
+    string_to_spv("trellis_rot_out_w_f32","trellis_rot_out_w.comp",{});
+    string_to_spv("trellis_rows_f32",     "trellis_rows.comp",     {});
+    string_to_spv("trellis_dct_f32",      "trellis_dct.comp",      {});
+    string_to_spv("trellis_out_f32",      "trellis_out.comp",      {});
 
     string_to_spv("gated_delta_net_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));
     string_to_spv("gated_delta_net_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));

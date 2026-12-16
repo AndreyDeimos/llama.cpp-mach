@@ -1,0 +1,44 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define WG 512u
+#ifndef XMAX
+#define XMAX 2304u
+#endif
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant, std430) uniform Parameters { uint m; uint k; };
+layout(binding = 0) readonly buffer WBuf { uvec2 w4[]; };
+layout(binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(binding = 2) writeonly buffer YBuf { float y[]; };
+shared float red[16];
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    if (row >= m) return;
+    const uint k4 = k >> 2u;
+    const uint base = row*k4;
+    float acc = 0.0f;
+    for (uint j = tid; j < k4; j += WG) {
+        const uvec2 wv = w4[base + j];
+        const vec2 a = unpackHalf2x16(wv.x);
+        const vec2 b = unpackHalf2x16(wv.y);
+        const vec4 xv = x4[j];
+        acc += a.x*xv.x + a.y*xv.y + b.x*xv.z + b.y*xv.w;
+    }
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    acc += subgroupShuffleXor(acc, 16u);
+    acc += subgroupShuffleXor(acc, 8u);
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+    if (lane == 0u) red[warp] = acc;
+    barrier();
+    if (tid == 0u) {
+        float s = 0.0f;
+        [[unroll]] for (uint w = 0u; w < 16u; ++w) s += red[w];
+        y[row] = s;
+    }
+}

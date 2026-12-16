@@ -1,0 +1,120 @@
+#version 450
+
+// Trellis matmul step 2 (warp path): xr = H_in(su * in * x) per slot and part.
+// One warp per (slot*part, rotation block); 4 warps per workgroup; block <= 768 floats in per-warp shared memory.
+// NVFP4 matrices have no rotation and no input signs: copy (io input scales still apply).
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+#define WG 128u
+#define WARPS 4u
+#define BLKMAX 768u
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n;
+    uint m;
+    uint rot;
+    uint n_used;
+    uint n_x;
+    uint n_part;
+    uint xr_off;
+    uint has_ids;
+    uint has_io;
+    uint ids_s0;
+    uint ids_s1;
+    uint x_s1;
+    uint x_s2;
+    uint io_s1;
+    uint signs_s1;
+    uint n_tok;
+    uint f16_out;
+};
+
+layout(binding = 0) readonly buffer DBuf { int desc[]; };
+layout(binding = 1) readonly buffer SgBuf { uint8_t signs[]; };
+layout(binding = 2) readonly buffer IBuf { int ids[]; };
+layout(binding = 3) readonly buffer OBuf { float io[]; };
+layout(binding = 4) readonly buffer XBuf { float x[]; };
+layout(binding = 5) buffer FBuf { float scr[]; };
+layout(binding = 6) buffer HBuf { float16_t scr16[]; };
+
+shared float sh[WARPS*BLKMAX];
+
+#extension GL_KHR_shader_subgroup_basic : require
+#include "trellis_fwht_warp.glsl"
+
+float sgn(const uint byte_off, const uint i) {
+    const uint b = uint(signs[byte_off + (i >> 3u)]);
+    return ((b >> (7u - (i & 7u))) & 1u) != 0u ? 1.0f : -1.0f;
+}
+
+void main() {
+    const uint blk_idx = gl_WorkGroupID.x;
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint warp    = tid >> 5u;
+    const uint lane    = tid & 31u;
+    const uint sp      = gl_WorkGroupID.y*WARPS + warp;
+    if (sp >= n_used*n_tok*n_part) {
+        return;
+    }
+
+    const uint slot = sp / n_part;
+    const uint p    = sp % n_part;
+    const uint s    = slot % n_used;
+    const uint t    = slot / n_used;
+    const uint e    = has_ids != 0u ? uint(ids[s*ids_s0 + t*ids_s1]) : 0u;
+    const uint im   = e*n_part + p;
+
+    const bool nvfp4 = desc[im*8u + 0u] == 2;
+    const bool do_rot = rot > 1u && !nvfp4;
+    const uint blk   = do_rot ? rot : 4096u;
+    const uint sbase = warp*BLKMAX;
+    const uint c0    = blk_idx*blk;
+    const uint xbase = (n_x == 1u ? 0u : (s % n_x)*x_s1) + t*x_s2;
+    const uint obase = xr_off + sp*n;
+    const uint signs_base = im*signs_s1;
+
+    if (!do_rot) {
+        for (uint c = c0 + lane; c < min(c0 + blk, n); c += 32u) {
+            float v = x[xbase + c];
+            if (has_io != 0u) {
+                v *= io[e*io_s1 + c];
+            }
+            if (!nvfp4) {
+                v *= sgn(signs_base, c);
+            }
+            if (f16_out != 0u) {
+                scr16[2u*xr_off + sp*n + c] = float16_t(v);
+            } else {
+                scr[obase + c] = v;
+            }
+        }
+        return;
+    }
+    for (uint i = lane; i < blk; i += 32u) {
+        const uint c = c0 + i;
+        float v = x[xbase + c];
+        if (has_io != 0u) {
+            v *= io[e*io_s1 + c];
+        }
+        sh[sbase + i] = v*sgn(signs_base, c);
+    }
+    memoryBarrierShared();
+    subgroupBarrier();
+    trellis_fwht_warp(blk, lane, sbase);
+    if (f16_out != 0u) {
+        for (uint i = lane; i < blk; i += 32u) {
+            scr16[2u*xr_off + sp*n + c0 + i] = float16_t(sh[sbase + i]);
+        }
+    } else {
+        for (uint i = lane; i < blk; i += 32u) {
+            scr[obase + c0 + i] = sh[sbase + i];
+        }
+    }
+}

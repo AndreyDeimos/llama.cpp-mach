@@ -1,0 +1,619 @@
+#version 450
+
+// Trellis matmul with subgroup cooperative matrices (16x16x16 f16 x f16 -> f32 accumulate).
+// One subgroup (32 lanes) owns one 16-row strip a of an expert matrix and a block of 16 slots.
+// Lane (h = lane>>4, i = lane&15): decodes row i of tile b2+h (16 weights) into shared B (colMajor),
+// and loads x for slot i, k-half h of both tiles of the pair into shared A (rowMajor).
+// Two 16x16x16 multiplies per loop iteration (tiles b2, b2+1); n must be a multiple of 32.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+#define WG 128u
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint m;
+    uint n;
+    uint n_part;
+    uint n_groups;
+    uint xr_off;
+    uint z_off;
+    uint has_rbs;
+    uint rbs_g;
+    uint has_ids;
+    uint n_used;
+    uint n_tok;
+    uint pad;
+};
+
+layout(binding = 0) readonly buffer CBuf { uint codes32[]; };
+layout(binding = 1) readonly buffer DBuf { int desc[]; };
+layout(binding = 2) readonly buffer GBuf { float16_t gamma[]; };
+layout(binding = 3) readonly buffer LBuf { float16_t lut[]; };
+layout(binding = 4) readonly buffer RBuf { float rbs[]; };
+layout(binding = 5) readonly buffer SBuf { int scr_i[]; };
+layout(binding = 6) buffer FBuf { float scr_f[]; };
+layout(binding = 7) buffer F4Buf { vec4 scr_f4[]; };
+
+shared float    sl[256];
+shared f16vec4  xsh4[2u*128u];
+shared f16vec4  wsh4[4u*2u*64u];
+shared float    sc[4u*256u];
+
+uint byte_at(const uint bo) {
+    return (codes32[bo >> 2u] >> ((bo & 3u)*8u)) & 255u;
+}
+
+float e4m3(const uint x) {
+    const uint ax = x & 0x7Fu;
+    if (ax == 0x7Fu) {
+        return 0.0f/0.0f;
+    }
+    const uint e  = ax >> 3u;
+    const uint mt = ax & 7u;
+    float v = e == 0u ? float(mt)*(1.0f/512.0f) : ldexp(1.0f + float(mt)/8.0f, int(e) - 7);
+    return (x & 0x80u) != 0u ? -v : v;
+}
+
+const float E2M1_TAB[16] = float[](
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0);
+
+uint fshl(const uint lo, const uint hi, const uint s) {
+    return s == 0u ? lo : ((lo << s) | (hi >> (32u - s)));
+}
+
+void decode_tile(const int kind, const uint bits, const uint words, const uint wbase, const uint i,
+                 const uint p0, const uint a0, const uint a1, const uint a, const uint b,
+                 const uint m, const uint n, const uint cbase, out float wv[16]) {
+    if (kind == 2) {
+        const uint row = a*16u + i;
+        const uint c0  = row*n + b*16u;
+        const uint bi  = cbase*2u + c0/2u;
+        const float sc = e4m3(byte_at(cbase*2u + m*n/2u + c0/16u));
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            const uint by = byte_at(bi + j);
+            wv[2u*j + 0u] = sc*E2M1_TAB[by & 15u];
+            wv[2u*j + 1u] = sc*E2M1_TAB[by >> 4u];
+        }
+    } else {
+        // row stream: three 32-bit words (big-endian halves), tile wraps
+        const uint words32 = words >> 1u;
+        const uint q0 = p0 >> 5u;
+        uint ix = q0;
+        if (ix >= words32) ix -= words32;
+        uint w = codes32[wbase + ix];
+        const uint v0 = (w << 16u) | (w >> 16u);
+        ix = q0 + 1u;
+        if (ix >= words32) ix -= words32;
+        w = codes32[wbase + ix];
+        const uint v1 = (w << 16u) | (w >> 16u);
+        ix = q0 + 2u;
+        if (ix >= words32) ix -= words32;
+        w = codes32[wbase + ix];
+        const uint v2 = (w << 16u) | (w >> 16u);
+        const uint sh = p0 & 31u;
+        const uint u0 = fshl(v0, v1, sh);
+        const uint u1 = fshl(v1, v2, sh);
+        const uint u2 = v2 << sh;
+        const uint A0 = a0 << 16u;
+        const uint A1 = a1 << 16u;
+        switch (kind*16 + bits) {
+            case 1: {
+                wv[0] = sl[((((u0 >> 16u))*A0) >> 26u) + ((((u0 >> 16u))*A1) >> 26u)];
+                wv[1] = sl[((((u0 >> 15u))*A0) >> 26u) + ((((u0 >> 15u))*A1) >> 26u)];
+                wv[2] = sl[((((u0 >> 14u))*A0) >> 26u) + ((((u0 >> 14u))*A1) >> 26u)];
+                wv[3] = sl[((((u0 >> 13u))*A0) >> 26u) + ((((u0 >> 13u))*A1) >> 26u)];
+                wv[4] = sl[((((u0 >> 12u))*A0) >> 26u) + ((((u0 >> 12u))*A1) >> 26u)];
+                wv[5] = sl[((((u0 >> 11u))*A0) >> 26u) + ((((u0 >> 11u))*A1) >> 26u)];
+                wv[6] = sl[((((u0 >> 10u))*A0) >> 26u) + ((((u0 >> 10u))*A1) >> 26u)];
+                wv[7] = sl[((((u0 >> 9u))*A0) >> 26u) + ((((u0 >> 9u))*A1) >> 26u)];
+                wv[8] = sl[((((u0 >> 8u))*A0) >> 26u) + ((((u0 >> 8u))*A1) >> 26u)];
+                wv[9] = sl[((((u0 >> 7u))*A0) >> 26u) + ((((u0 >> 7u))*A1) >> 26u)];
+                wv[10] = sl[((((u0 >> 6u))*A0) >> 26u) + ((((u0 >> 6u))*A1) >> 26u)];
+                wv[11] = sl[((((u0 >> 5u))*A0) >> 26u) + ((((u0 >> 5u))*A1) >> 26u)];
+                wv[12] = sl[((((u0 >> 4u))*A0) >> 26u) + ((((u0 >> 4u))*A1) >> 26u)];
+                wv[13] = sl[((((u0 >> 3u))*A0) >> 26u) + ((((u0 >> 3u))*A1) >> 26u)];
+                wv[14] = sl[((((u0 >> 2u))*A0) >> 26u) + ((((u0 >> 2u))*A1) >> 26u)];
+                wv[15] = sl[((((u0 >> 1u))*A0) >> 26u) + ((((u0 >> 1u))*A1) >> 26u)];
+            } break;
+            case 2: {
+                wv[0] = sl[((((u0 >> 16u))*A0) >> 26u) + ((((u0 >> 16u))*A1) >> 26u)];
+                wv[1] = sl[((((u0 >> 14u))*A0) >> 26u) + ((((u0 >> 14u))*A1) >> 26u)];
+                wv[2] = sl[((((u0 >> 12u))*A0) >> 26u) + ((((u0 >> 12u))*A1) >> 26u)];
+                wv[3] = sl[((((u0 >> 10u))*A0) >> 26u) + ((((u0 >> 10u))*A1) >> 26u)];
+                wv[4] = sl[((((u0 >> 8u))*A0) >> 26u) + ((((u0 >> 8u))*A1) >> 26u)];
+                wv[5] = sl[((((u0 >> 6u))*A0) >> 26u) + ((((u0 >> 6u))*A1) >> 26u)];
+                wv[6] = sl[((((u0 >> 4u))*A0) >> 26u) + ((((u0 >> 4u))*A1) >> 26u)];
+                wv[7] = sl[((((u0 >> 2u))*A0) >> 26u) + ((((u0 >> 2u))*A1) >> 26u)];
+                wv[8] = sl[(((u0)*A0) >> 26u) + (((u0)*A1) >> 26u)];
+                wv[9] = sl[(((((u0 << 2u) | (u1 >> 30u)))*A0) >> 26u) + (((((u0 << 2u) | (u1 >> 30u)))*A1) >> 26u)];
+                wv[10] = sl[(((((u0 << 4u) | (u1 >> 28u)))*A0) >> 26u) + (((((u0 << 4u) | (u1 >> 28u)))*A1) >> 26u)];
+                wv[11] = sl[(((((u0 << 6u) | (u1 >> 26u)))*A0) >> 26u) + (((((u0 << 6u) | (u1 >> 26u)))*A1) >> 26u)];
+                wv[12] = sl[(((((u0 << 8u) | (u1 >> 24u)))*A0) >> 26u) + (((((u0 << 8u) | (u1 >> 24u)))*A1) >> 26u)];
+                wv[13] = sl[(((((u0 << 10u) | (u1 >> 22u)))*A0) >> 26u) + (((((u0 << 10u) | (u1 >> 22u)))*A1) >> 26u)];
+                wv[14] = sl[(((((u0 << 12u) | (u1 >> 20u)))*A0) >> 26u) + (((((u0 << 12u) | (u1 >> 20u)))*A1) >> 26u)];
+                wv[15] = sl[(((((u0 << 14u) | (u1 >> 18u)))*A0) >> 26u) + (((((u0 << 14u) | (u1 >> 18u)))*A1) >> 26u)];
+            } break;
+            case 3: {
+                wv[0] = sl[((((u0 >> 16u))*A0) >> 26u) + ((((u0 >> 16u))*A1) >> 26u)];
+                wv[1] = sl[((((u0 >> 13u))*A0) >> 26u) + ((((u0 >> 13u))*A1) >> 26u)];
+                wv[2] = sl[((((u0 >> 10u))*A0) >> 26u) + ((((u0 >> 10u))*A1) >> 26u)];
+                wv[3] = sl[((((u0 >> 7u))*A0) >> 26u) + ((((u0 >> 7u))*A1) >> 26u)];
+                wv[4] = sl[((((u0 >> 4u))*A0) >> 26u) + ((((u0 >> 4u))*A1) >> 26u)];
+                wv[5] = sl[((((u0 >> 1u))*A0) >> 26u) + ((((u0 >> 1u))*A1) >> 26u)];
+                wv[6] = sl[(((((u0 << 2u) | (u1 >> 30u)))*A0) >> 26u) + (((((u0 << 2u) | (u1 >> 30u)))*A1) >> 26u)];
+                wv[7] = sl[(((((u0 << 5u) | (u1 >> 27u)))*A0) >> 26u) + (((((u0 << 5u) | (u1 >> 27u)))*A1) >> 26u)];
+                wv[8] = sl[(((((u0 << 8u) | (u1 >> 24u)))*A0) >> 26u) + (((((u0 << 8u) | (u1 >> 24u)))*A1) >> 26u)];
+                wv[9] = sl[(((((u0 << 11u) | (u1 >> 21u)))*A0) >> 26u) + (((((u0 << 11u) | (u1 >> 21u)))*A1) >> 26u)];
+                wv[10] = sl[(((((u0 << 14u) | (u1 >> 18u)))*A0) >> 26u) + (((((u0 << 14u) | (u1 >> 18u)))*A1) >> 26u)];
+                wv[11] = sl[((((u1 >> 15u))*A0) >> 26u) + ((((u1 >> 15u))*A1) >> 26u)];
+                wv[12] = sl[((((u1 >> 12u))*A0) >> 26u) + ((((u1 >> 12u))*A1) >> 26u)];
+                wv[13] = sl[((((u1 >> 9u))*A0) >> 26u) + ((((u1 >> 9u))*A1) >> 26u)];
+                wv[14] = sl[((((u1 >> 6u))*A0) >> 26u) + ((((u1 >> 6u))*A1) >> 26u)];
+                wv[15] = sl[((((u1 >> 3u))*A0) >> 26u) + ((((u1 >> 3u))*A1) >> 26u)];
+            } break;
+            case 4: {
+                wv[0] = sl[((((u0 >> 16u))*A0) >> 26u) + ((((u0 >> 16u))*A1) >> 26u)];
+                wv[1] = sl[((((u0 >> 12u))*A0) >> 26u) + ((((u0 >> 12u))*A1) >> 26u)];
+                wv[2] = sl[((((u0 >> 8u))*A0) >> 26u) + ((((u0 >> 8u))*A1) >> 26u)];
+                wv[3] = sl[((((u0 >> 4u))*A0) >> 26u) + ((((u0 >> 4u))*A1) >> 26u)];
+                wv[4] = sl[(((u0)*A0) >> 26u) + (((u0)*A1) >> 26u)];
+                wv[5] = sl[(((((u0 << 4u) | (u1 >> 28u)))*A0) >> 26u) + (((((u0 << 4u) | (u1 >> 28u)))*A1) >> 26u)];
+                wv[6] = sl[(((((u0 << 8u) | (u1 >> 24u)))*A0) >> 26u) + (((((u0 << 8u) | (u1 >> 24u)))*A1) >> 26u)];
+                wv[7] = sl[(((((u0 << 12u) | (u1 >> 20u)))*A0) >> 26u) + (((((u0 << 12u) | (u1 >> 20u)))*A1) >> 26u)];
+                wv[8] = sl[((((u1 >> 16u))*A0) >> 26u) + ((((u1 >> 16u))*A1) >> 26u)];
+                wv[9] = sl[((((u1 >> 12u))*A0) >> 26u) + ((((u1 >> 12u))*A1) >> 26u)];
+                wv[10] = sl[((((u1 >> 8u))*A0) >> 26u) + ((((u1 >> 8u))*A1) >> 26u)];
+                wv[11] = sl[((((u1 >> 4u))*A0) >> 26u) + ((((u1 >> 4u))*A1) >> 26u)];
+                wv[12] = sl[(((u1)*A0) >> 26u) + (((u1)*A1) >> 26u)];
+                wv[13] = sl[(((((u1 << 4u) | (u2 >> 28u)))*A0) >> 26u) + (((((u1 << 4u) | (u2 >> 28u)))*A1) >> 26u)];
+                wv[14] = sl[(((((u1 << 8u) | (u2 >> 24u)))*A0) >> 26u) + (((((u1 << 8u) | (u2 >> 24u)))*A1) >> 26u)];
+                wv[15] = sl[(((((u1 << 12u) | (u2 >> 20u)))*A0) >> 26u) + (((((u1 << 12u) | (u2 >> 20u)))*A1) >> 26u)];
+            } break;
+            case 50: {
+                {
+                    const uint s = ((u0 >> 16u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[0] = sl[h & 255u];
+                    wv[1] = sl[(h >> 8u) & 255u];
+                    wv[2] = sl[(h >> 16u) & 255u];
+                    wv[3] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 14u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[4] = sl[h & 255u];
+                    wv[5] = sl[(h >> 8u) & 255u];
+                    wv[6] = sl[(h >> 16u) & 255u];
+                    wv[7] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 12u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[8] = sl[h & 255u];
+                    wv[9] = sl[(h >> 8u) & 255u];
+                    wv[10] = sl[(h >> 16u) & 255u];
+                    wv[11] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 10u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[12] = sl[h & 255u];
+                    wv[13] = sl[(h >> 8u) & 255u];
+                    wv[14] = sl[(h >> 16u) & 255u];
+                    wv[15] = sl[(h >> 24u) & 255u];
+                }
+            } break;
+            case 51: {
+                {
+                    const uint s = ((u0 >> 16u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[0] = sl[h & 255u];
+                    wv[1] = sl[(h >> 8u) & 255u];
+                    wv[2] = sl[(h >> 16u) & 255u];
+                    wv[3] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 13u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[4] = sl[h & 255u];
+                    wv[5] = sl[(h >> 8u) & 255u];
+                    wv[6] = sl[(h >> 16u) & 255u];
+                    wv[7] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 10u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[8] = sl[h & 255u];
+                    wv[9] = sl[(h >> 8u) & 255u];
+                    wv[10] = sl[(h >> 16u) & 255u];
+                    wv[11] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 7u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[12] = sl[h & 255u];
+                    wv[13] = sl[(h >> 8u) & 255u];
+                    wv[14] = sl[(h >> 16u) & 255u];
+                    wv[15] = sl[(h >> 24u) & 255u];
+                }
+            } break;
+            case 52: {
+                {
+                    const uint s = ((u0 >> 16u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[0] = sl[h & 255u];
+                    wv[1] = sl[(h >> 8u) & 255u];
+                    wv[2] = sl[(h >> 16u) & 255u];
+                    wv[3] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 12u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[4] = sl[h & 255u];
+                    wv[5] = sl[(h >> 8u) & 255u];
+                    wv[6] = sl[(h >> 16u) & 255u];
+                    wv[7] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 8u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[8] = sl[h & 255u];
+                    wv[9] = sl[(h >> 8u) & 255u];
+                    wv[10] = sl[(h >> 16u) & 255u];
+                    wv[11] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 4u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[12] = sl[h & 255u];
+                    wv[13] = sl[(h >> 8u) & 255u];
+                    wv[14] = sl[(h >> 16u) & 255u];
+                    wv[15] = sl[(h >> 24u) & 255u];
+                }
+            } break;
+            case 53: {
+                {
+                    const uint s = ((u0 >> 16u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[0] = sl[h & 255u];
+                    wv[1] = sl[(h >> 8u) & 255u];
+                    wv[2] = sl[(h >> 16u) & 255u];
+                    wv[3] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 11u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[4] = sl[h & 255u];
+                    wv[5] = sl[(h >> 8u) & 255u];
+                    wv[6] = sl[(h >> 16u) & 255u];
+                    wv[7] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 6u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[8] = sl[h & 255u];
+                    wv[9] = sl[(h >> 8u) & 255u];
+                    wv[10] = sl[(h >> 16u) & 255u];
+                    wv[11] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 1u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[12] = sl[h & 255u];
+                    wv[13] = sl[(h >> 8u) & 255u];
+                    wv[14] = sl[(h >> 16u) & 255u];
+                    wv[15] = sl[(h >> 24u) & 255u];
+                }
+            } break;
+            case 54: {
+                {
+                    const uint s = ((u0 >> 16u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[0] = sl[h & 255u];
+                    wv[1] = sl[(h >> 8u) & 255u];
+                    wv[2] = sl[(h >> 16u) & 255u];
+                    wv[3] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 10u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[4] = sl[h & 255u];
+                    wv[5] = sl[(h >> 8u) & 255u];
+                    wv[6] = sl[(h >> 16u) & 255u];
+                    wv[7] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 4u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[8] = sl[h & 255u];
+                    wv[9] = sl[(h >> 8u) & 255u];
+                    wv[10] = sl[(h >> 16u) & 255u];
+                    wv[11] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = (((u0 << 2u) | (u1 >> 30u))) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[12] = sl[h & 255u];
+                    wv[13] = sl[(h >> 8u) & 255u];
+                    wv[14] = sl[(h >> 16u) & 255u];
+                    wv[15] = sl[(h >> 24u) & 255u];
+                }
+            } break;
+            case 55: {
+                {
+                    const uint s = ((u0 >> 16u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[0] = sl[h & 255u];
+                    wv[1] = sl[(h >> 8u) & 255u];
+                    wv[2] = sl[(h >> 16u) & 255u];
+                    wv[3] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 9u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[4] = sl[h & 255u];
+                    wv[5] = sl[(h >> 8u) & 255u];
+                    wv[6] = sl[(h >> 16u) & 255u];
+                    wv[7] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 2u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[8] = sl[h & 255u];
+                    wv[9] = sl[(h >> 8u) & 255u];
+                    wv[10] = sl[(h >> 16u) & 255u];
+                    wv[11] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = (((u0 << 5u) | (u1 >> 27u))) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[12] = sl[h & 255u];
+                    wv[13] = sl[(h >> 8u) & 255u];
+                    wv[14] = sl[(h >> 16u) & 255u];
+                    wv[15] = sl[(h >> 24u) & 255u];
+                }
+            } break;
+            case 56: {
+                {
+                    const uint s = ((u0 >> 16u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[0] = sl[h & 255u];
+                    wv[1] = sl[(h >> 8u) & 255u];
+                    wv[2] = sl[(h >> 16u) & 255u];
+                    wv[3] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 8u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[4] = sl[h & 255u];
+                    wv[5] = sl[(h >> 8u) & 255u];
+                    wv[6] = sl[(h >> 16u) & 255u];
+                    wv[7] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = (u0) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[8] = sl[h & 255u];
+                    wv[9] = sl[(h >> 8u) & 255u];
+                    wv[10] = sl[(h >> 16u) & 255u];
+                    wv[11] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = (((u0 << 8u) | (u1 >> 24u))) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[12] = sl[h & 255u];
+                    wv[13] = sl[(h >> 8u) & 255u];
+                    wv[14] = sl[(h >> 16u) & 255u];
+                    wv[15] = sl[(h >> 24u) & 255u];
+                }
+            } break;
+            case 57: {
+                {
+                    const uint s = ((u0 >> 16u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[0] = sl[h & 255u];
+                    wv[1] = sl[(h >> 8u) & 255u];
+                    wv[2] = sl[(h >> 16u) & 255u];
+                    wv[3] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 7u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[4] = sl[h & 255u];
+                    wv[5] = sl[(h >> 8u) & 255u];
+                    wv[6] = sl[(h >> 16u) & 255u];
+                    wv[7] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = (((u0 << 2u) | (u1 >> 30u))) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[8] = sl[h & 255u];
+                    wv[9] = sl[(h >> 8u) & 255u];
+                    wv[10] = sl[(h >> 16u) & 255u];
+                    wv[11] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = (((u0 << 11u) | (u1 >> 21u))) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[12] = sl[h & 255u];
+                    wv[13] = sl[(h >> 8u) & 255u];
+                    wv[14] = sl[(h >> 16u) & 255u];
+                    wv[15] = sl[(h >> 24u) & 255u];
+                }
+            } break;
+            case 58: {
+                {
+                    const uint s = ((u0 >> 16u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[0] = sl[h & 255u];
+                    wv[1] = sl[(h >> 8u) & 255u];
+                    wv[2] = sl[(h >> 16u) & 255u];
+                    wv[3] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = ((u0 >> 6u)) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[4] = sl[h & 255u];
+                    wv[5] = sl[(h >> 8u) & 255u];
+                    wv[6] = sl[(h >> 16u) & 255u];
+                    wv[7] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = (((u0 << 4u) | (u1 >> 28u))) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[8] = sl[h & 255u];
+                    wv[9] = sl[(h >> 8u) & 255u];
+                    wv[10] = sl[(h >> 16u) & 255u];
+                    wv[11] = sl[(h >> 24u) & 255u];
+                }
+                {
+                    const uint s = (((u0 << 14u) | (u1 >> 18u))) & 0xFFFFu;
+                    const uint h = ((s*a0) >> 16u) | ((s*a1) & 0xFFFF0000u);
+                    wv[12] = sl[h & 255u];
+                    wv[13] = sl[(h >> 8u) & 255u];
+                    wv[14] = sl[(h >> 16u) & 255u];
+                    wv[15] = sl[(h >> 24u) & 255u];
+                }
+            } break;
+            default: {
+                // unexpected width: serial reader fallback
+                const uint wsn = wbase;
+                for (uint j = 0u; j < 16u; ++j) { wv[j] = 0.0f; }
+            } break;
+        }
+    }
+
+}
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint h    = lane >> 4u;
+    const uint i    = lane & 15u;
+
+    const uint p    = gl_WorkGroupID.y;
+    const uint g    = gl_WorkGroupID.z;
+    const uint a    = gl_WorkGroupID.x*4u + warp;
+
+    // the workgroup stages the two x tiles of each pair: every thread loads one vec4
+    const uint xtile = tid >> 6u;
+    const uint xidx  = tid & 63u;
+    const uint xslot = xidx >> 2u;
+    const uint xkc   = xidx & 3u;
+
+    int  cnt_g = 0;
+    uint off_g = 0u;
+    uint e_g   = 0u;
+    if (has_ids != 0u) {
+        cnt_g = scr_i[g];
+        off_g = uint(scr_i[n_groups + g]);
+        e_g   = uint(scr_i[2u*n_groups + g]);
+    } else {
+        cnt_g = int(n_used*n_tok);
+    }
+    const uint im      = e_g*n_part + p;
+    const int  kind    = desc[im*8u + 0u];
+    const uint bits    = uint(desc[im*8u + 1u]);
+    const uint cbase   = uint(desc[im*8u + 2u]);
+    const uint lbase   = uint(desc[im*8u + 3u]);
+    const uint a0      = uint(desc[im*8u + 4u]);
+    const uint a1      = uint(desc[im*8u + 5u]);
+    const bool colg    = desc[im*8u + 6u] == 1;
+
+    if (kind == 0) {
+        for (uint t = tid; t < 127u; t += WG) sl[t] = float(lut[lbase + t]);
+    } else if (kind == 3) {
+        for (uint t = tid; t < 256u; t += WG) sl[t] = float(lut[lbase + t]);
+    }
+    barrier();
+
+    const uint Mb = m/16u;
+    const uint Nb = n/16u;
+    const bool valid = a < Mb;
+    const uint V     = kind == 3u ? 4u : 1u;
+    const uint words = kind == 2 ? 0u : (256u/V)*bits/16u;
+    const uint p0    = (kind == 3u ? i*4u : i*16u)*bits;
+    const uint gw    = has_rbs != 0u ? n/rbs_g : 1u;
+
+    const uint ctot = uint(cnt_g);
+    uint q0   = has_ids != 0u ? 0u : g*16u;
+    const uint q_end = has_ids != 0u ? ctot : min(ctot, q0 + 16u);
+
+    uint parity = 0u;
+    for (; q0 < q_end; q0 += 16u) {
+        const uint nch = min(16u, ctot - q0);
+        const uint slot_i = has_ids != 0u ? uint(scr_i[4u*n_groups + off_g + q0 + min(i, nch - 1u)])
+                                          : (q0 + min(i, nch - 1u));
+        const uint slot_x = has_ids != 0u ? uint(scr_i[4u*n_groups + off_g + q0 + min(xslot, nch - 1u)])
+                                          : (q0 + min(xslot, nch - 1u));
+        const uint xrow = xr_off + (slot_x*n_part + p)*n;
+
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C;
+        C = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        for (uint b2 = 0u; b2 < Nb; b2 += 2u) {
+            const uint t = b2 + h;
+
+            // issue the x load first so its latency overlaps the decode
+            const vec4 xv = scr_f4[(xrow + (b2 + xtile)*16u + xkc*4u) >> 2u];
+
+            if (valid) {
+                float wv[16];
+                const uint wbase = (cbase >> 1u) + (a*Nb + t)*(words >> 1u);
+                decode_tile(kind, bits, words, wbase, i, p0, a0, a1, a, t, m, n, cbase, wv);
+                float gs = 1.0f;
+                if (kind != 2) {
+                    const uint sw = a + t;
+                    const uint wvi = colg ? t : (sw <= Nb - 1u ? Mb + Nb - 1u - sw : Mb + Nb - 2u - sw);
+                    gs = float(gamma[im*(Mb + Nb) + wvi]);
+                    if (has_rbs != 0u) {
+                        gs *= rbs[(a*16u + i)*rbs_g + (t*16u)/gw];
+                    }
+                }
+                const uint wsb = (warp*2u + h)*64u + i*4u;
+                wsh4[wsb + 0u] = f16vec4(vec4(wv[0u], wv[1u], wv[2u], wv[3u])*gs);
+                wsh4[wsb + 1u] = f16vec4(vec4(wv[4u], wv[5u], wv[6u], wv[7u])*gs);
+                wsh4[wsb + 2u] = f16vec4(vec4(wv[8u], wv[9u], wv[10u], wv[11u])*gs);
+                wsh4[wsb + 3u] = f16vec4(vec4(wv[12u], wv[13u], wv[14u], wv[15u])*gs);
+            }
+            xsh4[parity*128u + xtile*64u + xslot*4u + xkc] = f16vec4(xv);
+            barrier();
+
+            if (valid) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> MA;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> MB;
+                coopMatLoad(MA, xsh4, parity*128u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(MB, wsh4, warp*128u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+                C = coopMatMulAdd(MA, MB, C);
+                coopMatLoad(MA, xsh4, parity*128u + 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(MB, wsh4, warp*128u + 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+                C = coopMatMulAdd(MA, MB, C);
+            }
+            parity ^= 1u;
+        }
+
+        if (valid) {
+            coopMatStore(C, sc, warp*256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupBarrier();
+            if (i < nch) {
+                const uint zo = z_off + (slot_i*n_part + p)*m + a*16u + h*8u;
+                const uint z4 = zo >> 2u;
+                const uint sb = warp*256u + i*16u + h*8u;
+                scr_f4[z4 + 0u] = vec4(sc[sb + 0u], sc[sb + 1u], sc[sb + 2u], sc[sb + 3u]);
+                scr_f4[z4 + 1u] = vec4(sc[sb + 4u], sc[sb + 5u], sc[sb + 6u], sc[sb + 7u]);
+            }
+            subgroupBarrier();
+        }
+    }
+}

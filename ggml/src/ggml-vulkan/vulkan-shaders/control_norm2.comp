@@ -1,0 +1,37 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#define WG 256u
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant, std430) uniform Parameters {
+    uint ncols;
+    float eps;
+};
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer B { float b[]; };
+layout(binding = 2) writeonly buffer D { float d[]; };
+shared float red[8];
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint rt  = gl_LocalInvocationID.x;
+    const uint warp = rt >> 5u;
+    const uint lane = rt & 31u;
+    float s = 0.0f;
+    if (row == 0u) {
+        for (uint c = rt; c < ncols; c += WG) { const float x = a[c]; s = fma(x, x, s); }
+    } else {
+        for (uint c = rt; c < ncols; c += WG) { const float x = b[c]; s = fma(x, x, s); }
+    }
+    s = subgroupAdd(s);
+    if (lane == 0u) red[warp] = s;
+    barrier();
+    float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    const float sc = inversesqrt(tot/float(ncols) + eps);
+    const uint base = row*ncols;
+    if (row == 0u) {
+        for (uint c = rt; c < ncols; c += WG) d[base + c] = a[c]*sc;
+    } else {
+        for (uint c = rt; c < ncols; c += WG) d[base + c] = b[c]*sc;
+    }
+}

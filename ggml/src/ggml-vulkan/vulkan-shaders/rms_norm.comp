@@ -224,8 +224,14 @@ void main() {
         rms_norm(12);
     } else if (num_blocks > 8) {
         rms_norm(10);
-    } else if (num_blocks > 4) {
+    } else if (num_blocks > 7) {
         rms_norm(8);
+    } else if (num_blocks == 7) {
+        rms_norm(7);
+    } else if (num_blocks == 6) {
+        rms_norm(6);
+    } else if (num_blocks == 5) {
+        rms_norm(5);
     } else if (num_blocks == 4) {
         rms_norm(4);
     } else if (num_blocks == 3) {

@@ -1,0 +1,49 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#define WARPS 8u
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant, std430) uniform Parameters {
+    uint ncols;
+    uint nrows;
+    float eps;
+    float scale_s;
+    float scale_b;
+    uint do_mul;
+};
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) writeonly buffer D { float d[]; };
+layout(binding = 2) readonly buffer W { float w[]; };
+void main() {
+    const uint row = gl_WorkGroupID.x*WARPS + (gl_LocalInvocationID.x >> 5u);
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    if (row >= nrows) return;
+    const uint base = row*ncols;
+    float s = 0.0f;
+    if (do_mul != 0u) {
+        for (uint c = lane; c < ncols; c += 32u) {
+            const float xi = a[base + c]*w[base + c];
+            s = fma(xi, xi, s);
+        }
+    } else {
+        for (uint c = lane; c < ncols; c += 32u) {
+            const float xi = a[base + c];
+            s = fma(xi, xi, s);
+        }
+    }
+    s = subgroupAdd(s);
+    const float is = 1.0f/max(sqrt(s), eps);
+    if (do_mul != 0u) {
+        for (uint c = lane; c < ncols; c += 32u) {
+            const float m = a[base + c]*w[base + c];
+            precise float t = m*is;
+            d[base + c] = t*scale_s + scale_b;
+        }
+    } else {
+        for (uint c = lane; c < ncols; c += 32u) {
+            const float m = a[base + c];
+            precise float t = m*is;
+            d[base + c] = t*scale_s + scale_b;
+        }
+    }
+}

@@ -1,0 +1,21 @@
+#version 450
+#define WG 256u
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant, std430) uniform Parameters { uint n; };
+layout(binding = 0) readonly buffer FBuf { float fpre[]; };
+layout(binding = 1) readonly buffer GBuf { float gpre[]; };
+layout(binding = 2) readonly buffer CBuf { float cur[]; };
+layout(binding = 3) readonly buffer MBuf { float msg[]; };
+layout(binding = 4) writeonly buffer DBuf { float dst[]; };
+float optanh(float x) {
+    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
+}
+void main() {
+    const uint i = gl_WorkGroupID.x*WG + gl_LocalInvocationID.x;
+    if (i >= n) return;
+    const float f = optanh(fpre[i]);
+    const float g = optanh(gpre[i]);
+    const float fm = f*cur[i];
+    const float gm = g*msg[i];
+    dst[i] = (cur[i] - fm) + gm;
+}

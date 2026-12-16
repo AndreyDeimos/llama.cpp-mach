@@ -1,0 +1,28 @@
+#version 450
+
+// Fast transpose for the common ggml_cont(ggml_transpose(x)) case where the
+// source dim0 is small (<= 8) and the source is a transpose view of a
+// contiguous tensor: dst is contiguous [ne0, ne1, ne2], src element
+// (i0, i1, i2) sits at src_plane[i0][i1 + ne1*i2] with plane stride ne1.
+// Each thread reads one element from each of the k planes (coalesced across
+// the warp) and writes k contiguous output elements.
+
+#include "types.glsl"
+#include "generic_unary_head.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint i1 = gl_GlobalInvocationID.x;
+    const uint i2 = gl_GlobalInvocationID.y;
+    if (i1 >= p.ne01 || i2 >= p.ne02 * p.ne03) {
+        return;
+    }
+    const uint k = p.ne00;
+    const uint pidx = i1 + p.ne01 * i2;
+    const uint src_base = get_aoffset() + i1 + p.ne01 * k * i2;
+    const uint dst_base = get_doffset() + pidx * k;
+    for (uint i0 = 0u; i0 < k; ++i0) {
+        data_d[dst_base + i0] = D_TYPE(data_a[src_base + i0 * p.ne01]);
+    }
+}

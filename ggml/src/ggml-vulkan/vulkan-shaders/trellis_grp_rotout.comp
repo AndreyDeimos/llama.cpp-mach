@@ -1,0 +1,45 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#define WG 512u
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant, std430) uniform Parameters {
+    uint n;
+    uint m[5];
+    uint res_off[5];
+    uint sign_off[5];
+    uint scale_off[5];
+    uint io_off[5];
+};
+layout(binding = 0) readonly buffer SgBuf { uint8_t signs[]; };
+layout(binding = 1) readonly buffer ScBuf { float scale[]; };
+layout(binding = 2) readonly buffer IBuf { float io[]; };
+layout(binding = 3) buffer FBuf { float scr[]; };
+shared float sh[4096];
+#include "trellis_fwht.glsl"
+void main() {
+    const uint mem = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint m = m[mem];
+    const uint zoff = 11520u + mem*3072u;
+    const uint zs = m == 3072u ? 1u : (m == 1024u ? 3u : 8u);
+    const uint roff = res_off[mem];
+    const float sc = scale[scale_off[mem]];
+    const uint sb_off = sign_off[mem] + (n >> 3u);
+    const uint io_off_ = io_off[mem] + n;
+    for (uint i = tid; i < m; i += WG) {
+        float zv = scr[zoff + i];
+        for (uint q = 1u; q < zs; ++q) {
+            zv += scr[zoff + i + q*m];
+        }
+        sh[i] = zv;
+    }
+    barrier();
+    trellis_fwht_group(m, tid);
+    for (uint i = tid; i < m; i += WG) {
+        const uint sb = uint(signs[sb_off + (i >> 3u)]);
+        const float sg = ((sb >> (7u - (i & 7u))) & 1u) != 0u ? 1.0f : -1.0f;
+        scr[roff + i] = sc*sh[i]*sg*io[io_off_ + i];
+    }
+}

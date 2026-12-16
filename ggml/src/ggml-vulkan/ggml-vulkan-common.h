@@ -138,6 +138,8 @@ void ggml_vk_rwkv_wkv7(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
 void ggml_vk_mach1_embed_rows(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
 void ggml_vk_mach1_ne_mm(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
 void ggml_vk_mach1_exp_mm(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+void ggml_vk_trellis_mm(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
+void ggml_vk_trellis_get_rows(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
 void ggml_vk_mach1_exp_basis(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
 void ggml_vk_mach1_d4_mm(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst);
 uint32_t ggml_vk_mach1_radix(int64_t d);
