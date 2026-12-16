@@ -26,7 +26,7 @@ Commands:
 ```
 
 - tg128: mean of five fresh processes (`-r 1`) and five `-r 2` runs. The second repetition drifts down ~1 t/s as the card warms, so the fresh `-r 1` range (56.20–56.60) is the steady-state decode rate. CUDA: three `-r 2` runs (64.01–64.04) and two `-r 1` runs (64.08–64.19).
-- "all fork fusions disabled" disables the Vulkan fusion plans (`GGML_VK_DISABLE_{SITU,CONV,L2FUSE,NORMDEC,CTRL,CNORM,CTMIX,MATSK,SIGMUL,TRELLIS_GRP,MATVEC,TANH_MUL}`) but keeps the base Vulkan trellis kernels; its numbers are from one `-r 2` run and one `-p 128 -n 16 -r 1` run.
+- "all fork fusions disabled" disables the Vulkan fusion plans (`GGML_VK_DISABLE_{SITU,CONV,L2FUSE,NORMDEC,CTRLFUSE,CNORM,CTMIX,MATSKFUSE,SIGMUL,TRELLIS_GRP,MATVEC,TANH_MUL}`) but keeps the base Vulkan trellis kernels; its numbers are from one `-r 2` run and one `-p 128 -n 16 -r 1` run.
 - Quality on a 1024-token sample (8 × 128-token chunks): PPL **4.6648 ± 0.40** for Vulkan default, **4.6502 ± 0.40** for CUDA, **4.6811 ± 0.41** for Vulkan with all fork fusions disabled. On a 63-token sample, Vulkan default vs CUDA: KL 0.00007, ΔP RMS 0.23%, 62/63 top-1 agreement (one near-tie flip). The `rms_norm`/`add_rms_norm`, L2 clip and CTMIX fusions are bit-exact vs the un-fused Vulkan baseline.
 - About 71% of the Vulkan token time is the trellis matmuls (12.8 ms of 18.0 ms); the remaining gap to CUDA is mostly trellis kernel efficiency and the coarser graph-level fusions in `ggml/src/ggml-cuda/fusion.cu`.
 
