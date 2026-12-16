@@ -6,6 +6,30 @@
 A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs **Mach-1**, **Mach-2** and **Majorana-1** models.
 Get the model from [SyzygyResearch/Mach-1-Additive-35B-GGUF](https://huggingface.co/SyzygyResearch/Mach-1-Additive-35B-GGUF), or see [Mach-2-Additive-Medium](#mach-2-additive-medium) and [Majorana-1](#majorana-1).
 
+## Vulkan performance (this fork)
+
+This fork adds a Vulkan decode path for [Majorana-1](#majorana-1) (Inkling-2-Mini at 1.716 bpw, 5.31 GiB GGUF). Measured on 2026-12-16 on a GeForce RTX 4060 8 GB (driver 620.70.06), Ryzen 5 5600:
+
+| Backend | tg128, `-r 1` (fresh process) | tg128, `-r 2` | pp128 |
+|---|---:|---:|---:|
+| CUDA (`build/bin`, upstream fast path) | 64.14 t/s | 64.03 t/s | 530.0 t/s |
+| Vulkan (`build-vk`, this fork) | **56.34 t/s** (56.20–56.60) | **55.61 t/s** (55.32–56.06) | 529.3 t/s |
+| Vulkan, all fork fusions disabled | — | 46.52 t/s | 505.0 t/s |
+
+Commands:
+
+```sh
+# decode: -p 1 -n 128 -> tg128
+./build-vk/bin/llama-bench -m Majorana-1.gguf -ngl 99 -fa on -ub 128 -ctk q4_0 -ctv q4_0 -p 1 -n 128 -r 1
+# prompt processing: -p 128 -n 16 -> pp128, tg16
+./build-vk/bin/llama-bench -m Majorana-1.gguf -ngl 99 -fa on -ub 128 -ctk q4_0 -ctv q4_0 -p 128 -n 16 -r 2
+```
+
+- tg128: mean of five fresh processes (`-r 1`) and five `-r 2` runs. The second repetition drifts down ~1 t/s as the card warms, so the fresh `-r 1` range (56.20–56.60) is the steady-state decode rate. CUDA: three `-r 2` runs (64.01–64.04) and two `-r 1` runs (64.08–64.19).
+- "all fork fusions disabled" disables the Vulkan fusion plans (`GGML_VK_DISABLE_{SITU,CONV,L2FUSE,NORMDEC,CTRL,CNORM,CTMIX,MATSK,SIGMUL,TRELLIS_GRP,MATVEC,TANH_MUL}`) but keeps the base Vulkan trellis kernels; its numbers are from one `-r 2` run and one `-p 128 -n 16 -r 1` run.
+- Quality on a 1024-token sample (8 × 128-token chunks): PPL **4.6648 ± 0.40** for Vulkan default, **4.6502 ± 0.40** for CUDA, **4.6811 ± 0.41** for Vulkan with all fork fusions disabled. On a 63-token sample, Vulkan default vs CUDA: KL 0.00007, ΔP RMS 0.23%, 62/63 top-1 agreement (one near-tie flip). The `rms_norm`/`add_rms_norm`, L2 clip and CTMIX fusions are bit-exact vs the un-fused Vulkan baseline.
+- About 71% of the Vulkan token time is the trellis matmuls (12.8 ms of 18.0 ms); the remaining gap to CUDA is mostly trellis kernel efficiency and the coarser graph-level fusions in `ggml/src/ggml-cuda/fusion.cu`.
+
 ## Quick start
 
 Download a build from [Releases](https://github.com/SyzygyResearch/llama.cpp-mach1/releases) — pick the archive for your hardware (**NVIDIA → cuda, AMD/Intel → vulkan**), unpack it, and run from inside:
@@ -95,7 +119,7 @@ The multimodal variant pairs the same language GGUF with a projector file — ge
 ./build/bin/llama-server -hf SyzygyResearch/Majorana-1-GGUF -ngl 99 -fa on -c 32768 --jinja --temp 1.0
 ```
 
-- The fast decode paths are CUDA, tuned for Ampere, Hopper and Blackwell, and Metal on Apple silicon. Other backends run the codec ops on the CPU.
+- The upstream fast decode paths are CUDA, tuned for Ampere, Hopper and Blackwell, and Metal on Apple silicon. This fork adds a Vulkan decode path for Majorana-1 (see [Vulkan performance](#vulkan-performance-this-fork)); CUDA remains the faster path.
 - Speculative decoding works with Inkling-2-Mini's DSpark drafter: export it as in [docs/speculative.md](docs/speculative.md#dspark-draft-dspark), then add `-md Inkling-2-Mini-DSpark.gguf --spec-type draft-dspark --spec-draft-n-max 3`.
 - Sample at temperature 1.0. The chat template is stored in the GGUF.
 
