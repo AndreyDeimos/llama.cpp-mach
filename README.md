@@ -1,5 +1,8 @@
 # llama.cpp-mach1
 
+> [!WARNING]
+> **This is a vibecoded fork.** The changes in this repository were written by AI coding agents under human direction and have not been audited or formally reviewed. Use at your own risk.
+
 A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs **Mach-1**, **Mach-2** and **Majorana-1** models.
 Get the model from [SyzygyResearch/Mach-1-Additive-35B-GGUF](https://huggingface.co/SyzygyResearch/Mach-1-Additive-35B-GGUF), or see [Mach-2-Additive-Medium](#mach-2-additive-medium) and [Majorana-1](#majorana-1).
 
