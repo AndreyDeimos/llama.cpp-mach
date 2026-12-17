@@ -1,10 +1,11 @@
 #version 450
 
-// Small-K (k == 16) batched MUL_MAT + fused broadcast SUB epilogue:
+// Small-K (k == 16) MUL_MAT + fused optional SUB epilogue:
 //   D[m, n, b] = sum_{i<16} A[i, m] * B[i, n, b]  (- S[0, n, b])
-// One thread owns one m row and loops over the whole batch: A is loaded once
-// into registers per thread, B/S reads are warp-uniform broadcasts, and D
-// stores are coalesced along m. A workgroup covers 256 m rows for one n.
+// One workgroup owns 256 m rows for one n column. The A tile (256 rows x 16)
+// is read coalesced as float4 and transposed into shared memory so each
+// thread then reads its own 16 values (and all threads read distinct banks).
+// B/S are read as warp-uniform broadcasts and D stores are coalesced along m.
 
 #extension GL_EXT_control_flow_attributes : require
 
@@ -21,33 +22,54 @@ layout(push_constant) uniform P {
     uint pad;   // 1: the last row of A is an implicit zero row (fused PAD)
 } p;
 
-layout(binding = 0) readonly buffer A { float data_a[]; };
+layout(binding = 0) readonly buffer A { vec4 data_a4[]; };
 layout(binding = 1) readonly buffer B { float data_b[]; };
 layout(binding = 2) writeonly buffer D { float data_d[]; };
 layout(binding = 3) readonly buffer S { float data_s[]; };
 
+shared float shA[16*257];
 shared float bsh[2048];
 
 void main() {
-    const uint r = gl_WorkGroupID.x*256u + gl_LocalInvocationID.x;
-    const uint j = gl_WorkGroupID.y;
-    const bool vr = r < p.m;
-    const bool vra = r < (p.m - p.pad);
-    float av[16];
-    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-        av[i] = vra ? data_a[i + 16u*r] : 0.0f;
-    }
     const uint tid = gl_LocalInvocationID.x;
-    const uint elems = 16u*p.batch;
+    const uint m0 = gl_WorkGroupID.x * 256u;
+    const uint j  = gl_WorkGroupID.y;
+    const uint rows = p.m - p.pad;
+
+    // stage A tile [m0, m0+256) x 16: A is [m][16] contiguous in memory
+    const uint a4base = (m0 * 16u) >> 2u;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        const uint e4 = tid + k * 256u;          // float4 index within the tile
+        const uint m_rel = e4 >> 2u;             // row within the tile
+        const uint i0 = (e4 & 3u) * 4u;          // first of 4 k values
+        vec4 v = vec4(0.0f);
+        if (m0 + m_rel < rows) {
+            v = data_a4[a4base + e4];
+        }
+        shA[(i0 + 0u)*257u + m_rel] = v.x;
+        shA[(i0 + 1u)*257u + m_rel] = v.y;
+        shA[(i0 + 2u)*257u + m_rel] = v.z;
+        shA[(i0 + 3u)*257u + m_rel] = v.w;
+    }
+
+    // stage B for this n column: B[i, j, b]
+    const uint elems = 16u * p.batch;
     for (uint e = tid; e < elems; e += 256u) {
         const uint bi = e & 15u;
         const uint bt = e >> 4u;
         bsh[e] = data_b[16u*j + bi + 16u*p.n*bt];
     }
     barrier();
+
+    const uint r = m0 + tid;
+    const bool vr = r < p.m;
+    float av[16];
+    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+        av[i] = shA[i*257u + tid];
+    }
     const uint d0 = r + p.m*j;
     const uint dstep = p.m*p.n;
-    const uint s0 = j*p.ss1;
+    const uint s0 = j * p.ss1;
     for (uint t = 0u; t < p.batch; ++t) {
         const uint bs = 16u*t;
         float acc = 0.0f;

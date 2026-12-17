@@ -13864,6 +13864,7 @@ static void ggml_vk_matsk_plan_try_pad(ggml_backend_vk_context * ctx, ggml_cgrap
     if (pad->ne[0] != 16 || bias->ne[0] != 16 || pad->ne[1] != bias->ne[1] + 1 ||
         pad->ne[2] != 1 || pad->ne[3] != 1 || bias->ne[2] != 1 || bias->ne[3] != 1) return;
     if (bias->ne[1] < 64 || bias->ne[1] > 8192) return;
+    if (get_misalign_bytes(ctx, bias) != 0) return;
     ggml_tensor * mul = nullptr;
     const int end = std::min(cgraph->n_nodes, node_idx + 96);
     for (int k = node_idx + 1; k < end; ++k) {
@@ -13873,7 +13874,7 @@ static void ggml_vk_matsk_plan_try_pad(ggml_backend_vk_context * ctx, ggml_cgrap
     if (!mul) return;
     if (!ggml_vk_mat_sk_ok(ctx, mul, nullptr)) return;
     // the padded tensor must not be read by any other node
-    for (int k = node_idx + 1; k < cgraph->n_nodes; ++k) {
+    for (int k = node_idx + 1; k < end; ++k) {
         ggml_tensor * t = cgraph->nodes[k];
         if (t == mul) continue;
         for (int i = 0; i < GGML_MAX_SRC; ++i) {
