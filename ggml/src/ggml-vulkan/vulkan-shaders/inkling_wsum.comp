@@ -1,0 +1,30 @@
+#version 450
+
+// Fused inkling2 MoE weighted reduction: dst[i] = sum_e down[i + e*n] * w[e]
+// folds the per-expert MUL (down * weights) and the chain of ADDs over the expert views into one kernel.
+// The multiply and add are kept separate (no FMA contraction) so the rounding matches the un-fused
+// MUL + ADD chain exactly; near-tie top-k expert selections otherwise flip on 1-ulp-weight differences.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n;
+    uint n_used;
+};
+
+layout(binding = 0) readonly buffer DownBuf { float down[]; };
+layout(binding = 1) readonly buffer WBuf { float w[]; };
+layout(binding = 2) buffer DstBuf { float dst[]; };
+
+void main() {
+    const uint i = gl_WorkGroupID.x*256u + gl_LocalInvocationID.x;
+    if (i >= n) {
+        return;
+    }
+    float s = 0.0f;
+    for (uint e = 0u; e < n_used; ++e) {
+        precise float p = down[i + e*n] * w[e];
+        s = s + p;
+    }
+    dst[i] = s;
+}

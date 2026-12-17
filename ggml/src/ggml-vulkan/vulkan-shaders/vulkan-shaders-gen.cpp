@@ -1202,6 +1202,12 @@ void process_shaders() {
     string_to_spv("ctrl_tail_f32", "ctrl_tail.comp", {});
     string_to_spv("control_norm2_f32", "control_norm2.comp", {});
     string_to_spv("sigmul_fused_f32", "sigmul_fused.comp", {});
+    string_to_spv("inkling_mix_nb1_f32", "inkling_mix.comp", {{"NBLK", "1"}});
+    string_to_spv("inkling_mix_nb2_f32", "inkling_mix.comp", {{"NBLK", "2"}});
+    string_to_spv("inkling_mix_nb3_f32", "inkling_mix.comp", {{"NBLK", "3"}});
+    string_to_spv("inkling_mix_nb4_f32", "inkling_mix.comp", {{"NBLK", "4"}});
+    string_to_spv("inkling_ctrl_f32", "inkling_ctrl.comp", {});
+    string_to_spv("inkling_wsum_f32", "inkling_wsum.comp", {});
     string_to_spv("trellis_conv_fused_res_f32", "trellis_conv_fused_res.comp", {});
     string_to_spv("rms_norm_dec_f32", "rms_norm_dec.comp", {});
     string_to_spv("trellis_group_f32",    "trellis_group.comp",    {});

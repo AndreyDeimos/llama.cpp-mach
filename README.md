@@ -8,13 +8,14 @@ Get the model from [SyzygyResearch/Mach-1-Additive-35B-GGUF](https://huggingface
 
 ## Vulkan performance (this fork)
 
-This fork adds a Vulkan decode path for [Majorana-1](#majorana-1) (Inkling-2-Mini at 1.716 bpw, 5.31 GiB GGUF). Measured on 2026-12-16 on a GeForce RTX 4060 8 GB (driver 620.70.06), Ryzen 5 5600:
+This fork adds a Vulkan decode path for [Majorana-1](#majorana-1) (Inkling-2-Mini at 1.716 bpw, 5.31 GiB GGUF). Measured on 2026-12-17 on a GeForce RTX 4060 8 GB (driver 620.70.06), Ryzen 5 5600:
 
 | Backend | tg128, `-r 1` (fresh process) | tg128, `-r 2` | pp128 |
 |---|---:|---:|---:|
-| CUDA (`build/bin`, upstream fast path) | 63.95 t/s | 64.03 t/s | 528.0 t/s |
-| Vulkan (`build-vk`, this fork) | **56.10 t/s** (55.96–56.39) | **55.40 t/s** (55.25–55.65) | 528.4 t/s |
-| Vulkan, all fork fusions disabled | — | 46.52 t/s | 505.0 t/s |
+| CUDA (`build/bin`, upstream fast path) | 64.03 t/s (64.03–64.04) | 64.00 t/s (64.00–64.01) | 527.1 t/s |
+| Vulkan (`build-vk`, this fork) | **58.30 t/s** (58.24–58.37) | **57.63 t/s** (57.63–57.63) | 529.7 t/s |
+| Vulkan, loop-control + MoE-sum fusions disabled | 57.49 t/s | 56.90 t/s | — |
+| Vulkan, all fork fusions disabled | — | 46.35 t/s | — |
 
 Commands:
 
@@ -25,10 +26,11 @@ Commands:
 ./build-vk/bin/llama-bench -m Majorana-1.gguf -ngl 99 -fa on -ub 128 -ctk q4_0 -ctv q4_0 -p 128 -n 16 -r 2
 ```
 
-- tg128: mean of nine fresh processes (`-r 1`) and five `-r 2` runs on the current build. The second repetition drifts down ~0.7 t/s as the card warms, so the fresh `-r 1` range (55.96–56.39) is the steady-state decode rate. Absolute tg128 drifts by ~0.3 t/s between runs with the GPU/CPU state; on the same state the A/B gain over the previous build is ~+0.35 t/s (55.6 → 56.0). CUDA: one `-r 1` run on the current state and three earlier `-r 2` runs (64.01–64.04).
-- "all fork fusions disabled" disables the Vulkan fusion plans (`GGML_VK_DISABLE_{SITU,CONV,L2FUSE,NORMDEC,CTRLFUSE,CNORM,CTMIX,MATSKFUSE,SIGMUL,TRELLIS_GRP,MATVEC,TANH_MUL}`) but keeps the base Vulkan trellis kernels; its numbers are from one `-r 2` run and one `-p 128 -n 16 -r 1` run.
-- Quality on a 1024-token sample (8 × 128-token chunks): PPL **4.6648 ± 0.40** for Vulkan default, **4.6502 ± 0.40** for CUDA, **4.6811 ± 0.41** for Vulkan with all fork fusions disabled. On a 63-token sample, Vulkan default vs CUDA: KL 0.00007, ΔP RMS 0.23%, 62/63 top-1 agreement (one near-tie flip). The `rms_norm`/`add_rms_norm`, L2 clip, CTMIX, PAD→mat_sk and dynamic short-conv fusions are bit-exact vs the un-fused Vulkan baseline (logits identical on the 63-token sample, PPL 4.1297).
-- About 72% of the Vulkan token time is the trellis matmuls (12.8 ms of 17.7 ms, 2328 nodes/token; the per-token GPU profile total is down from 18.1 ms / 2535 nodes before the PAD and dynamic short-conv fusions); the remaining gap to CUDA is mostly trellis kernel efficiency and the coarser graph-level fusions in `ggml/src/ggml-cuda/fusion.cu`.
+- tg128: mean of three fresh processes (`-r 1`: 58.24, 58.26, 58.37) and two `-r 2` runs (57.63, 57.63). The second repetition drifts down ~0.7 t/s as the card warms, so the fresh `-r 1` range is the steady-state decode rate. Absolute tg128 drifts by ~0.3 t/s between runs with the GPU/CPU state; on the same state the A/B gain of the two newest fusions is ~+0.8 t/s (57.49 → 58.30; loop-control fusion alone +0.56, MoE weighted-sum fusion alone +0.18). CUDA: two `-r 1` and two `-r 2` runs on the same state.
+- "loop-control + MoE-sum fusions disabled" sets `GGML_VK_DISABLE_LOOPCTRL=1 GGML_VK_DISABLE_WSUM=1`; the context-mix fusion stays enabled. "all fork fusions disabled" sets `GGML_VK_DISABLE_{SITU,CONV,L2FUSE,NORMDEC,CTRLFUSE,CNORM,CTMIX,MATSKFUSE,SIGMUL,TRELLIS_GRP,MATVEC,TANH_MUL,MIX,LOOPCTRL,WSUM}=1` but keeps the base Vulkan trellis kernels; that row is one `-r 2` run.
+- New in this build: the inkling2 context-mix (`inkling_mix`), loop-controller (`inkling_ctrl`) and MoE weighted-sum (`inkling_wsum`) kernels. `inkling_mix` replaces the stacked rms_norm + concat + query matmul + softmax + output matmul of a context mix with one dispatch (118 of 120 mixes; two fall back because their output buffers overlap inputs). `inkling_ctrl` replaces `concat + rms_norm + 3 control matvecs + 2 tanh + 2 mul + sub + add` plus the message and mixed-input CONT copies with two dispatches (attention controls: 57 of 72; the remaining 15 attention controls and the 24 FFN controls are left un-fused where the planner's buffer-overlap checks fail). `inkling_wsum` replaces the per-expert `MUL` plus the 7-deep `ADD` chain of the MoE expert reduction with one kernel (34 of 48 layer visits; for the other 14 the root ADD buffer aliases the 8-float expert-weight tensor, which the kernel cannot read safely). Loop-control weights are read from the existing f16 weight cache; the weighted sum keeps a separate multiply + add so it is bit-exact against the un-fused path.
+- Quality on a 1024-token sample (8 × 128-token chunks, `-c 128 -b 1`): PPL **5.779** for Vulkan default, **5.805** for CUDA, **5.791** for Vulkan with loop-control + weighted-sum disabled. On the single-chunk 63-token sample: PPL 4.1303 Vulkan default, 4.1343 Vulkan with loop-control + weighted-sum disabled, 4.1365 CUDA. Vulkan default vs CUDA on the 1024-token sample: mean KL 0.0015 (max 0.0204), mean Δp -0.001% ± 0.075%. Loop-control fusion alone vs the un-fused Vulkan baseline: mean KL 0.00014 (max 0.0023), 100% top-p agreement; the MoE weighted-sum fusion is bit-exact (mean KL 1e-6 once FMA contraction is disabled). The `rms_norm`/`add_rms_norm`, L2 clip, CTMIX, PAD→mat_sk and dynamic short-conv fusions are bit-exact vs the un-fused Vulkan baseline.
+- Token time is still dominated by the trellis matmuls: in the per-node profile about 14.0 ms of 18.3 ms is trellis kernels (2328 → 1467 enqueued nodes/token with the new fusions; the profile total includes ~0.95 ms of timestamp overhead, bench wall is ~17.2 ms). The remaining gap to CUDA is mostly trellis kernel efficiency (MoE `gate_up`/`down` ≈ 7.7 ms, attention groups/output ≈ 4.3 ms) and the coarser graph-level fusions in `ggml/src/ggml-cuda/fusion.cu`.
 
 ## Quick start
 

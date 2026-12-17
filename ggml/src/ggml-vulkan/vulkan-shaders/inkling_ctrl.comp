@@ -1,0 +1,158 @@
+#version 450
+
+// Fused inkling2 loop controller (two kernels sharing one pipeline, selected by push constant mode):
+//  mode 0: gate[rank] = W_down * [rms_norm(cur); rms_norm(msg)]   (concat + rms_norm + down matvec)
+//  mode 1: dst[i] = cur[i] - tanh(f[i])*cur[i] + tanh(g[i])*msg[i]  (gain/forget matvecs + tanh + blend)
+// cur may be a strided view (cur_off + i*cur_stride); msg is a row of the strided messages tensor.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#define WG 256u
+#define MAX_RANK 64u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint n;
+    uint rank;
+    uint cur_off;
+    uint cur_stride;
+    uint msg_off;
+    uint msg_stride;
+    uint mode;
+    float eps;
+};
+
+layout(binding = 0) readonly buffer CurBuf { float cur[]; };
+layout(binding = 1) readonly buffer MsgBuf { float msg[]; };
+layout(binding = 2) readonly buffer WdBuf { float16_t wd[]; };
+layout(binding = 3) buffer GateBuf { float gate[]; };
+layout(binding = 4) readonly buffer WgBuf { float16_t wg[]; };
+layout(binding = 5) readonly buffer WfBuf { float16_t wf[]; };
+layout(binding = 6) buffer DstBuf { float dst[]; };
+
+shared float sred[2u][8u];
+shared float sinv[2u];
+shared float sgate[MAX_RANK];
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint lane  = tid & 31u;
+    const uint warp  = tid >> 5u;
+    const uint gid   = gl_WorkGroupID.x;
+
+    if (mode == 0u) {
+        // n = 2304, WG = 256: 9 elements per thread, manually unrolled so every load is in flight together.
+        const uint r = gid;
+        const uint cb = cur_off + tid*cur_stride;
+        const uint mb = msg_off + tid*msg_stride;
+        const uint cs = WG*cur_stride;
+        const uint mstr = WG*msg_stride;
+        const float c0 = cur[cb + 0u*cs];
+        const float c1 = cur[cb + 1u*cs];
+        const float c2 = cur[cb + 2u*cs];
+        const float c3 = cur[cb + 3u*cs];
+        const float c4 = cur[cb + 4u*cs];
+        const float c5 = cur[cb + 5u*cs];
+        const float c6 = cur[cb + 6u*cs];
+        const float c7 = cur[cb + 7u*cs];
+        const float c8 = cur[cb + 8u*cs];
+        const float m0 = msg[mb + 0u*mstr];
+        const float m1 = msg[mb + 1u*mstr];
+        const float m2 = msg[mb + 2u*mstr];
+        const float m3 = msg[mb + 3u*mstr];
+        const float m4 = msg[mb + 4u*mstr];
+        const float m5 = msg[mb + 5u*mstr];
+        const float m6 = msg[mb + 6u*mstr];
+        const float m7 = msg[mb + 7u*mstr];
+        const float m8 = msg[mb + 8u*mstr];
+        float ssc = c0*c0; ssc = fma(c1, c1, ssc); ssc = fma(c2, c2, ssc); ssc = fma(c3, c3, ssc); ssc = fma(c4, c4, ssc); ssc = fma(c5, c5, ssc); ssc = fma(c6, c6, ssc); ssc = fma(c7, c7, ssc); ssc = fma(c8, c8, ssc);
+        float ssm = m0*m0; ssm = fma(m1, m1, ssm); ssm = fma(m2, m2, ssm); ssm = fma(m3, m3, ssm); ssm = fma(m4, m4, ssm); ssm = fma(m5, m5, ssm); ssm = fma(m6, m6, ssm); ssm = fma(m7, m7, ssm); ssm = fma(m8, m8, ssm);
+        ssc = subgroupAdd(ssc);
+        ssm = subgroupAdd(ssm);
+        if (lane == 0u) {
+            sred[0u][warp] = ssc;
+            sred[1u][warp] = ssm;
+        }
+        barrier();
+        if (tid == 0u) {
+            float sc = 0.0f;
+            float sm = 0.0f;
+            [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+                sc += sred[0u][w];
+                sm += sred[1u][w];
+            }
+            const float inv_n = 1.0f / float(n);
+            sinv[0u] = inversesqrt(sc*inv_n + eps);
+            sinv[1u] = inversesqrt(sm*inv_n + eps);
+        }
+        barrier();
+        const float inv_c = sinv[0u];
+        const float inv_m = sinv[1u];
+        const uint wb = r*(2u*n) + tid;
+        const float wc0 = float(wd[wb + 0u*WG]);
+        const float wc1 = float(wd[wb + 1u*WG]);
+        const float wc2 = float(wd[wb + 2u*WG]);
+        const float wc3 = float(wd[wb + 3u*WG]);
+        const float wc4 = float(wd[wb + 4u*WG]);
+        const float wc5 = float(wd[wb + 5u*WG]);
+        const float wc6 = float(wd[wb + 6u*WG]);
+        const float wc7 = float(wd[wb + 7u*WG]);
+        const float wc8 = float(wd[wb + 8u*WG]);
+        const float wm0 = float(wd[wb + n + 0u*WG]);
+        const float wm1 = float(wd[wb + n + 1u*WG]);
+        const float wm2 = float(wd[wb + n + 2u*WG]);
+        const float wm3 = float(wd[wb + n + 3u*WG]);
+        const float wm4 = float(wd[wb + n + 4u*WG]);
+        const float wm5 = float(wd[wb + n + 5u*WG]);
+        const float wm6 = float(wd[wb + n + 6u*WG]);
+        const float wm7 = float(wd[wb + n + 7u*WG]);
+        const float wm8 = float(wd[wb + n + 8u*WG]);
+        float acc = wc0*c0; acc = fma(wc1, c1, acc); acc = fma(wc2, c2, acc); acc = fma(wc3, c3, acc); acc = fma(wc4, c4, acc); acc = fma(wc5, c5, acc); acc = fma(wc6, c6, acc); acc = fma(wc7, c7, acc); acc = fma(wc8, c8, acc);
+        float accm = wm0*m0; accm = fma(wm1, m1, accm); accm = fma(wm2, m2, accm); accm = fma(wm3, m3, accm); accm = fma(wm4, m4, accm); accm = fma(wm5, m5, accm); accm = fma(wm6, m6, accm); accm = fma(wm7, m7, accm); accm = fma(wm8, m8, accm);
+        acc = acc*inv_c + accm*inv_m;
+        acc = subgroupAdd(acc);
+        if (lane == 0u) {
+            sred[0u][warp] = acc;
+        }
+        barrier();
+        if (tid == 0u) {
+            float sum = 0.0f;
+            [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+                sum += sred[0u][w];
+            }
+            gate[r] = sum;
+        }
+    } else {
+        // rank = 64: one warp per output row, 8 rows per workgroup (288 workgroups for n = 2304).
+        if (tid < rank) {
+            sgate[tid] = gate[tid];
+        }
+        barrier();
+        const uint i = gid*8u + warp;
+        if (i >= n) {
+            return;
+        }
+        const uint wb = i*rank;
+        const uint r0 = lane;
+        const uint r1 = lane + 32u;
+        const float g0v = sgate[r0];
+        const float g1v = sgate[r1];
+        float g = float(wg[wb + r0])*g0v;
+        float f = float(wf[wb + r0])*g0v;
+        g = fma(float(wg[wb + r1]), g1v, g);
+        f = fma(float(wf[wb + r1]), g1v, f);
+        g = subgroupAdd(g);
+        f = subgroupAdd(f);
+        if (lane == 0u) {
+            const float c = cur[cur_off + i*cur_stride];
+            const float m = msg[msg_off + i*msg_stride];
+            dst[i] = (c - tanh(f)*c) + tanh(g)*m;
+        }
+    }
+}

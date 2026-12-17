@@ -1093,6 +1093,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_ctrl_tail_f32;
     vk_pipeline pipeline_control_norm2_f32;
     vk_pipeline pipeline_sigmoid_mul_f32;
+    vk_pipeline pipeline_inkling_mix_nb1_f32;
+    vk_pipeline pipeline_inkling_mix_nb2_f32;
+    vk_pipeline pipeline_inkling_mix_nb3_f32;
+    vk_pipeline pipeline_inkling_mix_nb4_f32;
+    vk_pipeline pipeline_loopctrl_f32;
+    vk_pipeline pipeline_wsum_f32;
     vk_pipeline pipeline_matvec_k64_f16;
     vk_pipeline pipeline_matvec_smallm2304_f16;
     vk_pipeline pipeline_matvec_smallm4608_f16;
@@ -1514,6 +1520,47 @@ struct vk_sigmul_plan {
     uint32_t n;
 };
 
+struct vk_loopctrl_plan {
+    const ggml_tensor * cur;       // tensor the kernel reads cur from (base tensor)
+    const ggml_tensor * messages;  // [4, 2304] messages tensor
+    const ggml_tensor * wd;        // down weight [2n, rank]
+    const ggml_tensor * wg;        // gain weight [rank, n]
+    const ggml_tensor * wf;        // forget weight [rank, n]
+    const ggml_tensor * dst;       // add node output
+    const ggml_tensor * skip[13];
+    int n_skip;
+    uint32_t n, rank, cur_off, cur_stride, msg_off, msg_stride;
+    float eps;
+};
+
+struct vk_wsum_plan {
+    const ggml_tensor * down;    // [n, n_used] trellis output
+    const ggml_tensor * weights; // [n_used] expert weights
+    const ggml_tensor * exec;    // first add node (where the plan runs)
+    const ggml_tensor * dst;     // root add output [n]
+    const ggml_tensor * skip[17];
+    int n_skip;
+    uint32_t n, n_used;
+};
+
+struct vk_mix_plan {
+    const ggml_tensor * rms;
+    const ggml_tensor * concat;
+    const ggml_tensor * scores;
+    const ggml_tensor * softmax;
+    const ggml_tensor * cont;
+    const ggml_tensor * out;
+    const ggml_tensor * last;
+    const ggml_tensor * blocks;
+    const ggml_tensor * query;
+    uint32_t nb;
+    uint32_t nq;
+    float eps;
+    float scale;
+    bool normed;
+    bool skip_rms;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1536,6 +1583,7 @@ struct ggml_backend_vk_context {
         int64_t n;
     };
     std::unordered_map<const ggml_tensor *, vk_trellis_idx_entry> trellis_idx_cache;
+    vk_buffer loopctrl_gate { nullptr };
     vk_buffer trellis_grp_buf { nullptr };
     size_t trellis_grp_buf_size { 0 };
     bool trellis_grp_buf_used { false };
@@ -1560,6 +1608,14 @@ struct ggml_backend_vk_context {
     int ctmix_plans_n { 0 };
     vk_sigmul_plan sigmul_plans[8];
     int sigmul_plans_n { 0 };
+    vk_mix_plan mix_plans[8];
+    int mix_plans_n { 0 };
+    vk_loopctrl_plan loopctrl_plans[8];
+    int loopctrl_plans_n { 0 };
+    vk_wsum_plan wsum_plans[8];
+    int wsum_plans_n { 0 };
+    std::unordered_map<const ggml_tensor *, int> mix_rms_cons;
+    std::unordered_map<const ggml_tensor *, int> mix_rms_idx;
     // MACH1 op scratch, split in two halves that consecutive MACH1 ops alternate between
     size_t prealloc_size_mach1 {};
     vk_buffer prealloc_mach1;

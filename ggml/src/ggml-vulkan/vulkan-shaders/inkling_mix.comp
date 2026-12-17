@@ -1,0 +1,82 @@
+#version 450
+// Fused depth mixture for inkling2: one token, n_embd = 2304, n queries = 1..4.
+// states = [blocks stack rows (NBLK), last state]; scores = states * query; softmax; out = probs * states.
+// The last state is either rms_norm(last_raw) computed here (normed != 0) or a precomputed rms tensor.
+// Layout: states [2304, NBLK], last [2304], query [2304, nq] (query-major), dst [2304, nq] (query-major).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#define WG 256u
+#ifndef NBLK
+#define NBLK 1u
+#endif
+#define NSTA (NBLK + 1u)
+#define NEMBD 2304u
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant, std430) uniform Parameters {
+    uint nq;
+    float eps;
+    float scale;
+    uint normed;
+};
+layout(binding = 0) readonly buffer StBuf  { float states[]; };
+layout(binding = 1) readonly buffer LaBuf  { float lastx[]; };
+layout(binding = 2) readonly buffer QBuf  { float query[]; };
+layout(binding = 3) buffer DstBuf { float dst[]; };
+shared float red[NSTA + 2u][8u];
+void main() {
+    const uint t    = gl_LocalInvocationID.x;
+    const uint warp = t >> 5u;
+    const uint lane = t & 31u;
+    const uint q    = gl_WorkGroupID.y;
+    const uint qbase = q*NEMBD;
+    const bool norm  = normed != 0u;
+    float ss = 0.0f;
+    float lastxq = 0.0f;
+    float acc[NBLK];
+    [[unroll]] for (uint i = 0; i < NBLK; ++i) acc[i] = 0.0f;
+    [[unroll]] for (uint k = 0; k < 9u; ++k) {
+        const uint c = t + k*WG;
+        const float xc = lastx[c];
+        const float qv = query[qbase + c];
+        if (norm) ss = fma(xc, xc, ss);
+        lastxq = fma(xc, qv, lastxq);
+        [[unroll]] for (uint i = 0; i < NBLK; ++i) acc[i] = fma(states[i*NEMBD + c], qv, acc[i]);
+    }
+    ss = subgroupAdd(ss);
+    lastxq = subgroupAdd(lastxq);
+    [[unroll]] for (uint i = 0; i < NBLK; ++i) acc[i] = subgroupAdd(acc[i]);
+    if (lane == 0u) {
+        red[0][warp] = ss;
+        red[1][warp] = lastxq;
+        [[unroll]] for (uint i = 0; i < NBLK; ++i) red[2u + i][warp] = acc[i];
+    }
+    barrier();
+    float tss = 0.0f;
+    float tlastxq = 0.0f;
+    float tacc[NBLK];
+    [[unroll]] for (uint i = 0; i < NBLK; ++i) tacc[i] = 0.0f;
+    [[unroll]] for (uint w = 0; w < 8u; ++w) {
+        tss += red[0][w];
+        tlastxq += red[1][w];
+        [[unroll]] for (uint i = 0; i < NBLK; ++i) tacc[i] += red[2u + i][w];
+    }
+    const float rms = norm ? inversesqrt(tss / float(NEMBD) + eps) : 1.0f;
+    float s[NSTA];
+    [[unroll]] for (uint i = 0; i < NBLK; ++i) s[i] = tacc[i]*scale;
+    s[NBLK] = tlastxq*rms*scale;
+    float mx = s[0];
+    [[unroll]] for (uint i = 1; i < NSTA; ++i) mx = max(mx, s[i]);
+    float sum = 0.0f;
+    float pv[NSTA];
+    [[unroll]] for (uint i = 0; i < NSTA; ++i) { pv[i] = exp(s[i] - mx); sum += pv[i]; }
+    const float inv = 1.0f / sum;
+    [[unroll]] for (uint i = 0; i < NSTA; ++i) pv[i] *= inv;
+    [[unroll]] for (uint k = 0; k < 9u; ++k) {
+        const uint c = t + k*WG;
+        float o = 0.0f;
+        [[unroll]] for (uint i = 0; i < NBLK; ++i) o = fma(pv[i], states[i*NEMBD + c], o);
+        o = fma(pv[NBLK], lastx[c]*rms, o);
+        dst[c*nq + q] = o;   // dst is [nq, 2304]
+    }
+}

@@ -905,6 +905,29 @@ struct vk_sigmoid_mul_push_constants {
     uint32_t pad[3];
 };
 
+struct vk_inkling_mix_push_constants {
+    uint32_t nq;
+    float eps;
+    float scale;
+    uint32_t normed;
+};
+
+struct vk_loopctrl_push_constants {
+    uint32_t n;
+    uint32_t rank;
+    uint32_t cur_off;
+    uint32_t cur_stride;
+    uint32_t msg_off;
+    uint32_t msg_stride;
+    uint32_t mode;
+    float eps;
+};
+
+struct vk_wsum_push_constants {
+    uint32_t n;
+    uint32_t n_used;
+};
+
 struct vk_matvec_k64_push_constants {
     uint32_t m;
 };
